@@ -69,14 +69,18 @@ impl Server {
     }
 }
 
-async fn handle(stream: UnixStream, config: Arc<Config>) -> Result<()> {
-    let identity = Identity::for_peer(&stream).await;
-    if identity.peer_pid.is_some() && identity.ssh.is_none() {
-        log(&format!(
-            "warning: peer {:?} is not an ssh client; identity will be empty",
-            identity.peer_exe
-        ));
-    }
+async fn handle(mut stream: UnixStream, config: Arc<Config>) -> Result<()> {
+    // The Hello carries the tunnel-derived target hint, so read it before
+    // asking the peer process who it is.
+    let hello =
+        match tokio::time::timeout(HELLO_TIMEOUT, proto::read_frame::<_, C2S>(&mut stream)).await {
+            Ok(Ok(C2S::Hello(hello))) => hello,
+            Ok(Ok(C2S::Cancel)) => bail!("client cancelled before its hello"),
+            Ok(Err(e)) => bail!("no hello: {e}"),
+            Err(_) => bail!("no hello within {HELLO_TIMEOUT:?}"),
+        };
+
+    let identity = Identity::for_peer(&stream, hello.target_hint.as_deref()).await;
     log(&format!(
         "connection from pid {:?} ({:?}) target={:?}{}",
         identity.peer_pid,
@@ -90,13 +94,6 @@ async fn handle(stream: UnixStream, config: Arc<Config>) -> Result<()> {
     ));
 
     let (mut rd, wr) = stream.into_split();
-    let hello =
-        match tokio::time::timeout(HELLO_TIMEOUT, proto::read_frame::<_, C2S>(&mut rd)).await {
-            Ok(Ok(C2S::Hello(hello))) => hello,
-            Ok(Ok(C2S::Cancel)) => bail!("client cancelled before its hello"),
-            Ok(Err(e)) => bail!("no hello: {e}"),
-            Err(_) => bail!("no hello within {HELLO_TIMEOUT:?}"),
-        };
     if hello.proto != PROTO {
         let mut wr = wr;
         return send_error(
@@ -425,7 +422,7 @@ fn audit(
         "args": hello.args,
         "peer_pid": identity.peer_pid,
         "peer_exe": identity.peer_exe,
-        "peer_argv": identity.ssh.as_ref().map(|s| s.argv.clone()),
+        "peer_argv": identity.peer_argv.clone(),
         "target": identity.ssh.as_ref().and_then(|s| s.target.clone()),
         "host": identity.resolved.as_ref().and_then(|r| r.host.clone()),
         "cols": hello.cols,

@@ -24,8 +24,6 @@ pub struct SshArgs {
     pub control_path: Option<String>,
     pub port: Option<u16>,
     pub jump: Option<String>,
-    /// The whole argv, for auditing.
-    pub argv: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -42,6 +40,8 @@ pub struct Identity {
     pub peer_exe: Option<String>,
     pub ssh: Option<SshArgs>,
     pub resolved: Option<Resolved>,
+    /// The peer's raw argv, for the audit trail and for diagnosing a missing target.
+    pub peer_argv: Option<Vec<String>>,
     /// Why the identity is empty or partial. Surfaced by `baton list`/`doctor`
     /// and the server log: a silent empty identity costs hours to debug.
     pub note: Option<String>,
@@ -49,7 +49,7 @@ pub struct Identity {
 
 impl Identity {
     /// Best-effort: every step degrades to `None` instead of failing the call.
-    pub async fn for_peer(stream: &tokio::net::UnixStream) -> Self {
+    pub async fn for_peer(stream: &tokio::net::UnixStream, hint: Option<&str>) -> Self {
         let mut id = Identity::default();
         let pid = match peer_pid(stream) {
             Ok(pid) => pid,
@@ -61,8 +61,7 @@ impl Identity {
         id.peer_pid = Some(pid);
         id.peer_exe = exe_name(pid);
         let Some(argv) = cmdline(pid) else {
-            id.note = Some(format!("cannot read the command line of pid {pid}"));
-            return id;
+            return with_hint(id, hint).await;
         };
         // Only an ssh client tells us which machine we are talking to; anything
         // else (a local `baton run`, a test harness) simply has no identity.
@@ -74,17 +73,37 @@ impl Identity {
             ));
             return id;
         }
-        let ssh = parse_ssh_argv(&argv);
+        let mut ssh = parse_ssh_argv(&argv);
+        id.peer_argv = Some(argv.clone());
+        // A master's title still carries its control path: `ssh: <ctl> [mux]`.
+        // Recovering it lets actions reuse the authenticated connection (rsync -e).
+        if ssh.control_path.is_none() {
+            if let Some(ctl) = control_path_from_title(&argv[0]) {
+                ssh.control_path = Some(ctl);
+            }
+        }
+        if ssh.target.is_none() {
+            // A ControlMaster rewrites its own argv into `ssh: <ctl> [mux]`
+            // (setproctitle), so the destination is gone from /proc. Fall back
+            // to the name encoded in the tunnel socket path.
+            ssh.target = hint.map(str::to_string);
+            if ssh.target.is_some() {
+                id.note = Some(format!(
+                    "peer is an ssh master with a rewritten argv ({:?}); target taken from the tunnel name",
+                    argv.first()
+                ));
+            } else {
+                id.note = Some(format!("no destination in the peer argv: {argv:?}"));
+            }
+        }
         if ssh.target.is_some() {
             id.resolved = resolve(&ssh).await;
-            if id.resolved.is_none() {
+            if id.resolved.is_none() && id.note.is_none() {
                 id.note = Some(format!(
                     "ssh -G failed for target {:?}; host/port stay empty",
                     ssh.target
                 ));
             }
-        } else {
-            id.note = Some(format!("no destination in the peer argv: {argv:?}"));
         }
         id.ssh = Some(ssh);
         id
@@ -123,13 +142,35 @@ impl Identity {
     }
 }
 
+/// `ssh: /path/to/ctl [mux]` → `/path/to/ctl`. OpenSSH rewrites its title with
+/// setproctitle once the master is up; the format is the only place the control
+/// path survives, so the match is deliberately strict.
+pub fn control_path_from_title(argv0: &str) -> Option<String> {
+    let rest = argv0.strip_prefix("ssh: ")?;
+    let rest = rest.strip_suffix(" [mux]")?.trim();
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+/// Keep whatever we learned and attach the hint when there is no argv at all.
+async fn with_hint(mut id: Identity, hint: Option<&str>) -> Identity {
+    let Some(target) = hint else {
+        id.note = Some("no argv and no tunnel name".into());
+        return id;
+    };
+    let ssh = SshArgs {
+        target: Some(target.to_string()),
+        ..Default::default()
+    };
+    id.resolved = resolve(&ssh).await;
+    id.note = Some("target taken from the tunnel name (no readable argv)".into());
+    id.ssh = Some(ssh);
+    id
+}
+
 /// Parse the ssh client's argv. Tolerant by design: an option we mis-handle
 /// costs a wrong `target`, never a wrong action.
 pub fn parse_ssh_argv(argv: &[String]) -> SshArgs {
-    let mut out = SshArgs {
-        argv: argv.to_vec(),
-        ..Default::default()
-    };
+    let mut out = SshArgs::default();
     let mut i = 1; // skip argv[0]
     while i < argv.len() {
         let arg = &argv[i];
@@ -399,6 +440,21 @@ mod tests {
     fn a_command_after_the_destination_is_not_mistaken_for_it() {
         let a = parse_ssh_argv(&argv("ssh dev -t something"));
         assert_eq!(a.target.as_deref(), Some("dev"));
+    }
+
+    #[test]
+    fn a_master_title_yields_its_control_path() {
+        assert_eq!(
+            control_path_from_title("ssh: /home/me/.ssh/master-me@host:22 [mux]").as_deref(),
+            Some("/home/me/.ssh/master-me@host:22")
+        );
+        assert_eq!(control_path_from_title("ssh"), None);
+        assert_eq!(
+            control_path_from_title("ssh: /tmp/ctl"),
+            None,
+            "no [mux] marker"
+        );
+        assert_eq!(control_path_from_title("baton"), None);
     }
 
     #[tokio::test]

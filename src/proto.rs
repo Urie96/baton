@@ -44,6 +44,10 @@ pub struct Hello {
     pub cols: u16,
     pub rows: u16,
     pub term: Option<String>,
+    /// The destination this client believes it is behind, lifted from the
+    /// tunnel socket name (`/tmp/baton-<name>-<%C>.sock`). The server treats it
+    /// as a hint: it prefers what it can prove from the peer process.
+    pub target_hint: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -140,6 +144,7 @@ mod tests {
             cols: 80,
             rows: 24,
             term: Some("xterm-256color".into()),
+            target_hint: Some("dev".into()),
         });
         let body = rmp_serde::to_vec(&hello).unwrap();
         let back: C2S = rmp_serde::from_slice(&body).unwrap();

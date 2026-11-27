@@ -60,9 +60,15 @@ baton doctor           # in another shell: config, socket, actions, identity
 
 ```conf
 Host *
-    RemoteForward /tmp/baton-%C.sock /run/user/1000/baton.sock
+    RemoteForward /tmp/baton-%n-%C.sock /run/user/1000/baton.sock
     StreamLocalBindUnlink yes
 ```
+
+`%n` is not decoration: an OpenSSH **ControlMaster rewrites its own argv**
+(`setproctitle` → `ssh: <ctl> [mux]`), and since every forwarded connection is
+opened by the master, `/proc/<pid>/cmdline` no longer contains the destination.
+`baton` therefore takes the target from the tunnel socket name and falls back to
+the peer argv when there is no master (that path is validated by `ssh -G`).
 
 **Remote machine**: install the binary (or copy it), and optionally
 `contrib/baton-remote.sh` as `~/.local/bin/baton-remote`.

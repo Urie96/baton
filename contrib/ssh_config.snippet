@@ -1,18 +1,22 @@
 # Add to ~/.ssh/config on the machine with the screen (the baton server side).
 #
-# `%C` is a hash of (local hostname, remote host, port, user): one socket per
-# (machine, target) pair, stable across reconnects, distinct between machines.
+# `%n` is the destination *as typed* (`ssh macmini` → `macmini`), and that is
+# the only place the name survives: an OpenSSH ControlMaster rewrites its own
+# argv into `ssh: <ctl> [mux]`, so /proc/<pid>/cmdline no longer has it.
+# `%C` is a hash of (local hostname, remote host, port, user) and keeps two
+# machines from stealing each other's socket on the same remote host.
 # `StreamLocalBindUnlink` clears a stale socket left by a crashed session.
 #
-# Keep the path short: the sshd side limit is ~104 bytes and `%C` is already 40.
+# Keep the path short: the sshd side limit is ~104 bytes, `%C` alone is 40.
 
 Host *
-    RemoteForward /tmp/baton-%C.sock /run/user/1000/baton.sock
+    RemoteForward /tmp/baton-%n-%C.sock /run/user/1000/baton.sock
     StreamLocalBindUnlink yes
 
-# If your local socket is not the default, say so per Host instead:
+# If your local socket is not the default, say so per Host instead. The `%n`
+# prefix is what carries the identity, so keep it:
 # Host dev
-#     RemoteForward /tmp/baton-%C.sock ~/.local/state/baton/baton.sock
+#     RemoteForward /tmp/baton-%n-%C.sock ~/.local/state/baton/baton.sock
 
 # Caveat: `Host *` makes every ssh try to bind this path, including github.com,
 # which cannot forward; you will see one harmless warning per such connection.

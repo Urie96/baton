@@ -44,6 +44,7 @@ pub async fn run(run: Run) -> Result<i32> {
         cols,
         rows,
         term: std::env::var("TERM").ok(),
+        target_hint: target_hint(&path),
     });
     proto::write_frame(&mut stream, &hello).await?;
 
@@ -121,6 +122,7 @@ async fn ask_info(path: &Path) -> Result<Ready> {
         cols: 0,
         rows: 0,
         term: None,
+        target_hint: target_hint(path),
     });
     proto::write_frame(&mut stream, &hello).await?;
     loop {
@@ -131,6 +133,24 @@ async fn ask_info(path: &Path) -> Result<Ready> {
             _ => continue,
         }
     }
+}
+
+/// `/tmp/baton-<name>-<%C>.sock` (or `/tmp/baton-<name>.sock`) → `Some(name)`.
+/// The tunnel name is the only place a ControlMaster leaves the destination:
+/// it rewrites its own argv, so /proc/<pid>/cmdline no longer has it.
+fn target_hint(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let rest = name.strip_prefix("baton-")?.strip_suffix(".sock")?;
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some((head, tail)) = rest.rsplit_once('-') {
+        let looks_hashed = tail.len() == 40 && tail.chars().all(|c| c.is_ascii_hexdigit());
+        if looks_hashed && !head.is_empty() {
+            return Some(head.to_string());
+        }
+    }
+    Some(rest.to_string())
 }
 
 fn exit_code(exit: &Exit) -> i32 {
@@ -228,4 +248,24 @@ fn winsize() -> Option<(u16, u16)> {
         return None;
     }
     Some((ws.ws_col, ws.ws_row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::target_hint;
+    use std::path::Path;
+
+    #[test]
+    fn the_tunnel_name_is_the_destination() {
+        let hint = |p: &str| target_hint(Path::new(p));
+        assert_eq!(hint("/tmp/baton-dev.sock").as_deref(), Some("dev"));
+        assert_eq!(hint("/tmp/baton-1.2.3.4.sock").as_deref(), Some("1.2.3.4"));
+        // `%n-%C`: the name survives the hash
+        assert_eq!(
+            hint("/tmp/baton-macmini-9f2e4c1a8b7d6e5f4a3c2b1d0e9f8a7b6c5d4e3f.sock").as_deref(),
+            Some("macmini")
+        );
+        assert_eq!(hint("/tmp/baton.sock"), None);
+        assert_eq!(hint("/tmp/other-dev.sock"), None);
+    }
 }
