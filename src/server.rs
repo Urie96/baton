@@ -46,6 +46,14 @@ impl Server {
             self.socket.display(),
             config.actions.len()
         ));
+        // Forward target and listener path are two places that must agree, on
+        // two different machines, and a mismatch is invisible until a call
+        // resets the connection. Print the line that cannot disagree.
+        log(&format!(
+            "the ssh client must forward to exactly this path, e.g.: RemoteForward \
+             /tmp/baton-%n-%C.sock {}",
+            self.socket.display()
+        ));
 
         let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         loop {

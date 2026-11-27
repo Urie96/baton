@@ -1,45 +1,62 @@
 {
-  description = "baton — pass a command from a remote shell to local, allow-listed actions";
-
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    devshell.url = "github:urie96/devshell";
+    nixpkgs.follows = "devshell/nixpkgs";
+  };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      nixpkgs,
+      devshell,
+      ...
+    }@inputs:
     let
-      forAllSystems =
+      supportedSystems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "aarch64-darwin"
+      ];
+
+      forEachSupportedSystem =
         f:
-        nixpkgs.lib.genAttrs [
-          "x86_64-linux"
-          "aarch64-linux"
-          "x86_64-darwin"
-          "aarch64-darwin"
-        ] (system: f nixpkgs.legacyPackages.${system});
+        nixpkgs.lib.genAttrs supportedSystems (
+          system:
+          f {
+            inherit system;
+            pkgs = import nixpkgs { inherit system; };
+          }
+        );
     in
     {
-      packages = forAllSystems (pkgs: {
-        default = self.packages.${pkgs.stdenv.hostPlatform.system}.baton;
-        baton = pkgs.rustPlatform.buildRustPackage {
-          pname = "baton";
-          version = "0.1.0";
-          src = ./.;
-          cargoLock.lockFile = ./Cargo.lock;
-          meta = {
-            description = "Pass a command from a remote shell to local, allow-listed actions";
-            mainProgram = "baton";
+      packages = forEachSupportedSystem (
+        { pkgs, ... }:
+        {
+          default = pkgs.rustPlatform.buildRustPackage {
+            pname = "baton";
+            version = "0.1.0";
+            src = ./.;
+            cargoLock.lockFile = ./Cargo.lock;
+            meta = {
+              description = "Pass a command from a remote shell to allow-listed actions on the local machine";
+              license = pkgs.lib.licenses.mit;
+              mainProgram = "baton";
+            };
           };
-        };
-      });
+        }
+      );
 
-      devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShell {
-          packages = with pkgs; [
-            cargo
-            rustc
-            rust-analyzer
-            clippy
-            rustfmt
-          ];
-        };
-      });
+      devShells = forEachSupportedSystem (
+        { pkgs, system }:
+        {
+          default = devshell.lib.mkShell {
+            inherit inputs pkgs;
+            modules = [
+              {
+                languages.rust.enable = true;
+              }
+            ];
+          };
+        }
+      );
     };
 }

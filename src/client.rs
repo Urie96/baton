@@ -24,9 +24,13 @@ pub async fn run(run: Run) -> Result<i32> {
     let candidates: Vec<PathBuf> = std::iter::once(primary)
         .chain(others.iter().cloned())
         .collect();
-    if candidates.len() > 1 {
+    // More than one tunnel means more than one ssh client may be forwarding to
+    // this host; they are not interchangeable, so say which one answered
+    // instead of quietly acting on another machine's screen.
+    let announce = candidates.len() > 1;
+    if announce {
         eprintln!(
-            "baton: note: {} baton socket(s) visible, trying newest first: {}",
+            "baton: note: {} baton socket(s) visible, newest first: {}",
             candidates.len(),
             candidates
                 .iter()
@@ -36,12 +40,14 @@ pub async fn run(run: Run) -> Result<i32> {
         );
     }
 
-    // A dead endpoint (stale file, tunnel gone) must not stop the call: the
-    // session you are actually in is another candidate in the same directory.
+    // A socket file with no listener behind it (the state after a reconnect) is
+    // not fatal: skip it. A socket that *accepts* and then hangs up is
+    // somebody's live tunnel with a broken forward, so that one is reported
+    // rather than silently replaced by another machine's endpoint.
     let mut last: Option<anyhow::Error> = None;
     for (index, path) in candidates.iter().enumerate() {
         match UnixStream::connect(path).await {
-            Ok(stream) => return session(stream, path, &run).await,
+            Ok(stream) => return session(stream, path, &run, announce).await,
             Err(e) => {
                 let hint = match e.kind() {
                     std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe => {
@@ -54,7 +60,7 @@ pub async fn run(run: Run) -> Result<i32> {
                     _ => "",
                 };
                 if index + 1 < candidates.len() {
-                    eprintln!("baton: {}: {e}{hint}; trying the next one", path.display());
+                    eprintln!("baton: {}: {e}{hint}; skipping", path.display());
                 }
                 last = Some(anyhow!("connecting to {}: {e}{hint}", path.display()));
             }
@@ -63,7 +69,7 @@ pub async fn run(run: Run) -> Result<i32> {
     Err(last.unwrap_or_else(|| anyhow!("no usable baton socket")))
 }
 
-async fn session(mut stream: UnixStream, path: &Path, run: &Run) -> Result<i32> {
+async fn session(mut stream: UnixStream, path: &Path, run: &Run, announce: bool) -> Result<i32> {
     let want_tty = run.tty.unwrap_or_else(|| pty::is_tty(0) && pty::is_tty(1));
     let (cols, rows) = pty::size(1).unwrap_or((0, 0));
     let hello = C2S::Hello(Hello {
@@ -76,7 +82,9 @@ async fn session(mut stream: UnixStream, path: &Path, run: &Run) -> Result<i32> 
         term: std::env::var("TERM").ok(),
         target_hint: target_hint(path),
     });
-    proto::write_frame(&mut stream, &hello).await?;
+    proto::write_frame(&mut stream, &hello)
+        .await
+        .map_err(|e| tunnel_dead(path, e))?;
 
     // The socket is split so Ctrl-C can send `Cancel` while the main loop keeps
     // reading: that lets the server kill the process group and report an exit.
@@ -93,10 +101,16 @@ async fn session(mut stream: UnixStream, path: &Path, run: &Run) -> Result<i32> 
     // `_raw` is a guard, not a value: holding it is the point, because its Drop
     // puts the terminal back however we leave the loop.
     let mut _raw: Option<pty::RawMode> = None;
+    let mut greeted = false;
 
     loop {
         let msg: S2C = match proto::read_frame(&mut rd).await {
             Ok(msg) => msg,
+            // Nothing answered before the first frame: the endpoint is a live
+            // sshd whose forward target is not a live `baton serve`. That is a
+            // different failure from a server that died mid-call, and it is the
+            // one the user can fix.
+            Err(e) if !greeted => return Err(tunnel_dead(path, e)),
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 bail!("server closed the connection without an exit status")
             }
@@ -104,8 +118,16 @@ async fn session(mut stream: UnixStream, path: &Path, run: &Run) -> Result<i32> 
         };
         match msg {
             S2C::Ready(ready) => {
+                greeted = true;
                 if ready.proto != PROTO {
                     bail!("server speaks proto {} (we speak {PROTO})", ready.proto);
+                }
+                if announce {
+                    eprintln!(
+                        "baton: using {} (on {})",
+                        path.display(),
+                        ready.server_host.as_deref().unwrap_or("an unknown host")
+                    );
                 }
                 if ready.tty {
                     start_pty_pumps(writer.clone());
@@ -140,6 +162,19 @@ async fn session(mut stream: UnixStream, path: &Path, run: &Run) -> Result<i32> 
             }
         }
     }
+}
+
+/// The tunnel accepted the connection and then closed it without a word: the
+/// ssh client forwarded to a socket that is not a live `baton serve`. Name the
+/// endpoint and the path to compare, because a bare `ECONNRESET` sends people
+/// looking at the remote machine instead of the one whose screen they want.
+fn tunnel_dead(path: &Path, e: std::io::Error) -> anyhow::Error {
+    anyhow::Error::new(e).context(format!(
+        "{}: the tunnel is up but nothing behind it answered; the RemoteForward \
+         destination on the machine that owns this ssh client must be the path \
+         `baton serve` listens on there",
+        path.display()
+    ))
 }
 
 /// What `baton list` found. Dead endpoints are counted, not printed one by one:

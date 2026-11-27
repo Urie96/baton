@@ -216,7 +216,12 @@ pub fn parse_ssh_argv(argv: &[String]) -> SshArgs {
             }
             continue;
         }
-        // First positional argument is the destination.
+        // First positional argument is the destination. A rewritten title
+        // (setproctitle) leaves the rest of argc filled with empty strings, and
+        // an empty destination would resolve to nonsense via `ssh -G`.
+        if arg.is_empty() {
+            continue;
+        }
         if out.target.is_none() {
             out.target = Some(arg.clone());
         }
@@ -387,9 +392,9 @@ fn exe_name(_pid: i32) -> Option<String> {
     None
 }
 
-/// Whether the peer looks like an ssh client: its executable *or* the name it
-/// was invoked as (`exec -a`, wrappers, busybox). A false negative only loses
-/// the identity, never a call.
+/// Whether the peer looks like an ssh client: its executable, the name it was
+/// invoked as (`exec -a`, wrappers, busybox), or a ControlMaster's rewritten
+/// title. A false negative only loses the identity, never a call.
 pub fn looks_like_ssh(exe: Option<&str>, argv0: Option<&str>) -> bool {
     fn is_ssh(name: &str) -> bool {
         let base = Path::new(name)
@@ -398,7 +403,11 @@ pub fn looks_like_ssh(exe: Option<&str>, argv0: Option<&str>) -> bool {
             .unwrap_or_default();
         matches!(base.as_str(), "ssh" | "ssh.exe") || base.starts_with("ssh-")
     }
-    exe.is_some_and(is_ssh) || argv0.is_some_and(is_ssh)
+    // macOS has no /proc, so the executable name is unknown and `argv0` is all
+    // we get - and once the master is up that is `ssh: <ctl> [mux]`, whose
+    // basename is the control path, not `ssh`.
+    exe.is_some_and(is_ssh)
+        || argv0.is_some_and(|a| is_ssh(a) || control_path_from_title(a).is_some())
 }
 
 #[cfg(test)]
@@ -455,6 +464,31 @@ mod tests {
             "no [mux] marker"
         );
         assert_eq!(control_path_from_title("baton"), None);
+    }
+
+    #[test]
+    fn a_master_title_still_counts_as_an_ssh_peer() {
+        // macOS: no /proc/<pid>/exe, and the title is the only argv we get.
+        assert!(looks_like_ssh(
+            None,
+            Some("ssh: /Users/me/.ssh/master-me@host:22 [mux]")
+        ));
+        assert!(looks_like_ssh(None, Some("ssh")));
+        assert!(looks_like_ssh(Some("ssh"), Some("/usr/bin/ssh")));
+        assert!(!looks_like_ssh(None, Some("baton")));
+        assert!(!looks_like_ssh(None, Some("ssh: /tmp/ctl")));
+    }
+
+    #[test]
+    fn empty_argv_leftovers_are_not_the_destination() {
+        // KERN_PROCARGS2 (macOS) keeps argc after setproctitle, so the slots
+        // after the title read back as empty strings.
+        let a = parse_ssh_argv(&[
+            "ssh: /Users/me/.ssh/master-me@host:22 [mux]".into(),
+            "".into(),
+            "".into(),
+        ]);
+        assert_eq!(a.target, None, "the tunnel name is the fallback");
     }
 
     #[tokio::test]

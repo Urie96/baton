@@ -108,7 +108,7 @@ async fn main() -> Result<()> {
             for (path, ready) in seen.alive {
                 let target = ready.target.unwrap_or_default();
                 println!(
-                    "{}  ← {}@{}:{}  (via {:?}, {} actions: {})",
+                    "{}  ← {}@{}:{}  on {}",
                     path.display(),
                     target.user.clone().unwrap_or_else(|| "?".into()),
                     target.host.clone().unwrap_or_else(|| "?".into()),
@@ -116,6 +116,10 @@ async fn main() -> Result<()> {
                         .port
                         .map(|p| p.to_string())
                         .unwrap_or_else(|| "?".into()),
+                    ready.server_host.as_deref().unwrap_or("?"),
+                );
+                println!(
+                    "    via {:?}, {} actions: {}",
                     target.typed,
                     ready.actions.len(),
                     ready.actions.join(" ")

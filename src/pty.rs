@@ -24,10 +24,7 @@ pub fn open(cols: u16, rows: u16) -> io::Result<Pty> {
         if libc::grantpt(master_fd) != 0 || libc::unlockpt(master_fd) != 0 {
             return Err(io::Error::last_os_error());
         }
-        let mut name = [0 as libc::c_char; 128];
-        if libc::ptsname_r(master_fd, name.as_mut_ptr(), name.len()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let name = slave_name(master_fd)?;
         let slave_fd = libc::open(
             name.as_ptr(),
             libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
@@ -39,6 +36,26 @@ pub fn open(cols: u16, rows: u16) -> io::Result<Pty> {
         set_size(master_fd, cols, rows);
         Ok(Pty { master, slave })
     }
+}
+
+/// The slave's path. `ptsname_r` is a GNU/BSD extension that macOS lacks, so
+/// there we fall back to `ptsname`, whose buffer Darwin keeps per-thread.
+#[cfg(not(target_vendor = "apple"))]
+fn slave_name(master_fd: RawFd) -> io::Result<std::ffi::CString> {
+    let mut name = [0 as libc::c_char; 128];
+    if unsafe { libc::ptsname_r(master_fd, name.as_mut_ptr(), name.len()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    unsafe { Ok(std::ffi::CStr::from_ptr(name.as_ptr()).to_owned()) }
+}
+
+#[cfg(target_vendor = "apple")]
+fn slave_name(master_fd: RawFd) -> io::Result<std::ffi::CString> {
+    let ptr = unsafe { libc::ptsname(master_fd) };
+    if ptr.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { std::ffi::CStr::from_ptr(ptr) }.to_owned())
 }
 
 /// Resize the pty; the kernel turns this into SIGWINCH for the foreground group.

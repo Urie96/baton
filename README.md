@@ -60,6 +60,9 @@ baton doctor           # in another shell: config, socket, actions, identity
 
 ```conf
 Host *
+    # The destination must be the exact path `baton serve` printed at startup:
+    # Linux has $XDG_RUNTIME_DIR ($XDG_RUNTIME_DIR/baton.sock), macOS does not,
+    # so there the default is /tmp/baton-<uid>.sock.
     RemoteForward /tmp/baton-%n-%C.sock /run/user/1000/baton.sock
     StreamLocalBindUnlink yes
 ```
@@ -78,8 +81,16 @@ baton run open-url https://ci.example/123     # or: baton-remote open-url …
 ```
 
 `baton run` finds the tunnel by scanning `$TMPDIR/baton-*.sock` (newest first),
-or via `--socket` / `$BATON_SOCKET`. When more than one is visible it tells you
-which ones it ignored instead of guessing silently.
+or via `--socket` / `$BATON_SOCKET`. When more than one is visible it says
+which one answered and which host its server runs on, instead of guessing
+silently — several machines can forward to the same remote host, and their
+endpoints are not interchangeable.
+
+If `baton run` reports *the tunnel is up but nothing behind it answered*, the
+`RemoteForward` destination and the server's socket are two different paths:
+the remote sshd accepts the connection and then closes it. Compare the
+destination in `~/.ssh/config` with the `listening on …` line `baton serve`
+prints, and with the `RemoteForward` example it logs right after.
 
 ## How a call is decided
 

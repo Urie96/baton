@@ -4,8 +4,11 @@
 # looking at (the one that owns the ssh client).
 
 # Unix socket the server listens on. Defaults to $XDG_RUNTIME_DIR/baton.sock,
-# else /tmp/baton-<uid>.sock. Pick something short: the ssh RemoteForward path
-# length limit is ~104 bytes and lives in a different place (see README).
+# else /tmp/baton-<uid>.sock (macOS has no XDG_RUNTIME_DIR, so it gets the
+# latter). Whatever it resolves to, the ssh client's RemoteForward destination
+# must be exactly that path: `baton serve` prints the line to copy at startup.
+# Pick something short: the ssh RemoteForward path length limit is ~104 bytes
+# and lives in a different place (see README).
 # socket = "/run/user/1000/baton.sock"
 
 # JSONL audit trail. Defaults to $XDG_STATE_HOME/baton/audit.jsonl.
