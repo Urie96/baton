@@ -20,43 +20,61 @@ pub struct Run {
 }
 
 pub async fn run(run: Run) -> Result<i32> {
-    let (path, others) = discover(run.socket)?;
-    if !others.is_empty() {
+    let (primary, others) = discover(run.socket.clone())?;
+    let candidates: Vec<PathBuf> = std::iter::once(primary)
+        .chain(others.iter().cloned())
+        .collect();
+    if candidates.len() > 1 {
         eprintln!(
-            "baton: note: {} other baton socket(s) also visible: {}",
-            others.len(),
-            others
+            "baton: note: {} baton socket(s) visible, trying newest first: {}",
+            candidates.len(),
+            candidates
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
         );
     }
-    let mut stream = UnixStream::connect(&path).await.map_err(|e| {
-        let hint = match e.kind() {
-            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe => {
-                " (the tunnel is up but nothing is behind it: is `baton serve` running \
-                 on the machine that owns the ssh client?)"
-            }
-            std::io::ErrorKind::ConnectionRefused => {
-                " (dead tunnel endpoint; it disappears on reconnect)"
-            }
-            _ => "",
-        };
-        anyhow!("connecting to {}: {e}{hint}", path.display())
-    })?;
 
+    // A dead endpoint (stale file, tunnel gone) must not stop the call: the
+    // session you are actually in is another candidate in the same directory.
+    let mut last: Option<anyhow::Error> = None;
+    for (index, path) in candidates.iter().enumerate() {
+        match UnixStream::connect(path).await {
+            Ok(stream) => return session(stream, path, &run).await,
+            Err(e) => {
+                let hint = match e.kind() {
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe => {
+                        " (the tunnel is up but nothing is behind it: is `baton serve` running \
+                         on the machine that owns the ssh client?)"
+                    }
+                    std::io::ErrorKind::ConnectionRefused => {
+                        " (dead tunnel endpoint; reconnect creates a fresh one)"
+                    }
+                    _ => "",
+                };
+                if index + 1 < candidates.len() {
+                    eprintln!("baton: {}: {e}{hint}; trying the next one", path.display());
+                }
+                last = Some(anyhow!("connecting to {}: {e}{hint}", path.display()));
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow!("no usable baton socket")))
+}
+
+async fn session(mut stream: UnixStream, path: &Path, run: &Run) -> Result<i32> {
     let want_tty = run.tty.unwrap_or_else(|| pty::is_tty(0) && pty::is_tty(1));
     let (cols, rows) = pty::size(1).unwrap_or((0, 0));
     let hello = C2S::Hello(Hello {
         proto: PROTO,
-        action: run.action,
-        args: run.args,
+        action: run.action.clone(),
+        args: run.args.clone(),
         want_tty,
         cols,
         rows,
         term: std::env::var("TERM").ok(),
-        target_hint: target_hint(&path),
+        target_hint: target_hint(path),
     });
     proto::write_frame(&mut stream, &hello).await?;
 
@@ -274,7 +292,7 @@ fn discover(explicit: Option<PathBuf>) -> Result<(PathBuf, Vec<PathBuf>)> {
     if found.is_empty() {
         bail!(
             "no baton socket found in {}. Is the reverse tunnel up? \
-             (Host block needs: RemoteForward {}/baton-%C.sock <local socket>) \
+             (Host block needs: RemoteForward {}/baton-%n-%C.sock <local socket>) \
              or set BATON_SOCKET.",
             tmpdir().display(),
             tmpdir().display()

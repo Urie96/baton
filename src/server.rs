@@ -403,7 +403,12 @@ fn plain_command(
     identity: &Identity,
 ) -> std::process::Command {
     let mut cmd = std::process::Command::new(program);
-    cmd.stdin(Stdio::null());
+    // Piped, not inherited: the action's output belongs in Stdout/Stderr frames
+    // for the client. An inherited fd would also break whenever the server's own
+    // stdout is a pipe nobody reads: the child would die of SIGPIPE instead.
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     fill_command(&mut cmd, hello, identity);
     cmd
 }
