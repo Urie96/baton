@@ -1,0 +1,17 @@
+# ~/.config/systemd/user/baton.service
+#
+# Keeps the server up between reboots. It listens on the socket declared in
+# baton.toml (default $XDG_RUNTIME_DIR/baton.sock), which is the path the ssh
+# RemoteForward points at.
+[Unit]
+Description=baton — local actions for remote shells
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/baton serve
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

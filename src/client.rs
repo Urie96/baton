@@ -30,9 +30,19 @@ pub async fn run(run: Run) -> Result<i32> {
                 .join(", ")
         );
     }
-    let mut stream = UnixStream::connect(&path)
-        .await
-        .with_context(|| format!("connecting to {}", path.display()))?;
+    let mut stream = UnixStream::connect(&path).await.map_err(|e| {
+        let hint = match e.kind() {
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe => {
+                " (the tunnel is up but nothing is behind it: is `baton serve` running \
+                 on the machine that owns the ssh client?)"
+            }
+            std::io::ErrorKind::ConnectionRefused => {
+                " (dead tunnel endpoint; it disappears on reconnect)"
+            }
+            _ => "",
+        };
+        anyhow!("connecting to {}: {e}{hint}", path.display())
+    })?;
 
     let want_tty = run.tty.unwrap_or_else(|| stdin_is_tty() && stdout_is_tty());
     let (cols, rows) = winsize().unwrap_or((0, 0));
@@ -99,17 +109,32 @@ pub async fn run(run: Run) -> Result<i32> {
     }
 }
 
+/// What `baton list` found. Dead endpoints are counted, not printed one by one:
+/// a `/tmp` full of stale `baton-*.sock` files is the normal state after a few
+/// reconnects, and each one is not worth an error line.
+#[derive(Default)]
+pub struct Found {
+    pub alive: Vec<(PathBuf, Ready)>,
+    pub dead: Vec<PathBuf>,
+}
+
+impl Found {
+    pub fn is_empty(&self) -> bool {
+        self.alive.is_empty() && self.dead.is_empty()
+    }
+}
+
 /// `baton list` / `baton doctor`: ask identity-only questions, run nothing.
-pub async fn info(socket: Option<PathBuf>) -> Result<Vec<(PathBuf, Ready)>> {
+pub async fn info(socket: Option<PathBuf>) -> Result<Found> {
     let (path, others) = discover(socket)?;
-    let mut out = Vec::new();
+    let mut found = Found::default();
     for candidate in std::iter::once(path).chain(others) {
         match ask_info(&candidate).await {
-            Ok(ready) => out.push((candidate, ready)),
-            Err(e) => eprintln!("baton: {}: {e}", candidate.display()),
+            Ok(ready) => found.alive.push((candidate, ready)),
+            Err(_) => found.dead.push(candidate),
         }
     }
-    Ok(out)
+    Ok(found)
 }
 
 async fn ask_info(path: &Path) -> Result<Ready> {

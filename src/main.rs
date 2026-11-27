@@ -98,7 +98,13 @@ async fn main() -> Result<()> {
                 println!("no baton sockets found");
                 return Ok(());
             }
-            for (path, ready) in seen {
+            if !seen.dead.is_empty() {
+                println!(
+                    "({} dead endpoint(s) skipped: reconnect creates a fresh one)",
+                    seen.dead.len()
+                );
+            }
+            for (path, ready) in seen.alive {
                 let target = ready.target.unwrap_or_default();
                 println!(
                     "{}  ← {}@{}:{}  (via {:?}, {} actions: {})",
@@ -136,7 +142,7 @@ async fn main() -> Result<()> {
             println!("server     {state}");
             match client::info(Some(socket)).await {
                 Ok(seen) => {
-                    for (_, ready) in seen {
+                    for (_, ready) in seen.alive {
                         println!(
                             "identity   peer_pid={:?} target={:?} host={:?}",
                             ready.peer_pid,
