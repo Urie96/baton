@@ -1,0 +1,32 @@
+# baton: pass a command from a remote shell to local, allow-listed actions.
+#
+# Copy to ~/.config/baton/baton.toml on the machine whose screen you are
+# looking at (the one that owns the ssh client).
+
+# Unix socket the server listens on. Defaults to $XDG_RUNTIME_DIR/baton.sock,
+# else /tmp/baton-<uid>.sock. Pick something short: the ssh RemoteForward path
+# length limit is ~104 bytes and lives in a different place (see README).
+# socket = "/run/user/1000/baton.sock"
+
+# JSONL audit trail. Defaults to $XDG_STATE_HOME/baton/audit.jsonl.
+# audit = "~/.local/state/baton/audit.jsonl"
+
+[actions.open-url]
+program = "~/.config/baton/actions/open-url.sh"
+tty = "never"
+timeout = "30s"
+
+# Example of a fire-and-forget launcher: the *script* detaches, baton just
+# waits for the script's own exit.
+# [actions.mpv]
+# program = "~/.config/baton/actions/mpv.sh"
+# tty = "never"
+# timeout = "10s"
+
+# Example of a command that drives rsync over the connection the user already
+# authenticated. BATON_TARGET / BATON_SSH_CFG / BATON_SSH_CTL / BATON_SSH_PORT
+# are filled in by the server from the peer ssh client's argv.
+# [actions.rsync]
+# program = "~/.config/baton/actions/rsync.sh"
+# tty = "never"
+# timeout = "1h"

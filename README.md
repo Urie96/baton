@@ -1,0 +1,170 @@
+# baton
+
+A baton is what you pass to the next runner. Here it is passed from a shell on
+a remote machine back to the machine whose screen you are actually looking at.
+
+You are ssh'd into a dev box. You see a URL, a log path, a directory you want
+copied down. Today you either copy-paste it into a local terminal, or you build
+a per-terminal hack that guesses which ssh process is which (kitty's
+`get_connection_data`, tmux prefix tricks, …). `baton` replaces the guessing
+with one thing: **the tunnel connection itself is the identity**.
+
+```
+[laptop]                                       [dev box]
+                                              your shell
+~/.ssh/config                                    │
+  Host *                             baton run open-url https://…
+    RemoteForward /tmp/baton-%C.sock  ───┐       │
+                    ↓                    │       │
+  ssh client ── TCP ───────────────────► sshd ───┘
+      │                                   │
+      │  the forward arrives here,        │
+      │  opened by our own ssh client     │
+      ▼                                   │
+  /run/user/1000/baton.sock               │
+      ▼                                   │
+  baton serve                             │
+    ├─ SO_PEERCRED → pid → argv           │
+    │     → target, -F, -S, -p            │
+    ├─ policy check (tty, timeout)        │
+    └─ exec the action's program          │
+       2026-01-01 baton[..] open-url from Some("dev") → code=0
+```
+
+## What it is not
+
+- Not a shell: only declared actions run, argv is never passed to a shell.
+- Not a file transport: file bytes never go through the socket. Actions call
+  `rsync`/`scp` themselves, over the connection you already authenticated.
+- Not a daemon per call: one connection = one invocation, and the local side is
+  a plain listener + a process per call.
+
+## Quick start
+
+**Local machine** (the one with the screen):
+
+```bash
+cargo build --release
+install -Dm755 target/release/baton ~/.local/bin/baton
+
+mkdir -p ~/.config/baton/actions
+cp baton.example.toml        ~/.config/baton/baton.toml
+cp actions/open-url.sh       ~/.config/baton/actions/open-url.sh
+chmod +x ~/.config/baton/actions/open-url.sh
+
+baton serve            # leave it running; it prints the socket path
+baton doctor           # in another shell: config, socket, actions, identity
+```
+
+**Same local machine**, in `~/.ssh/config`:
+
+```conf
+Host *
+    RemoteForward /tmp/baton-%C.sock /run/user/1000/baton.sock
+    StreamLocalBindUnlink yes
+```
+
+**Remote machine**: install the binary (or copy it), and optionally
+`contrib/baton-remote.sh` as `~/.local/bin/baton-remote`.
+
+```bash
+baton run open-url https://ci.example/123     # or: baton-remote open-url …
+```
+
+`baton run` finds the tunnel by scanning `$TMPDIR/baton-*.sock` (newest first),
+or via `--socket` / `$BATON_SOCKET`. When more than one is visible it tells you
+which ones it ignored instead of guessing silently.
+
+## How a call is decided
+
+| Layer | Who decides |
+| --- | --- |
+| Which actions exist | the local `baton.toml` |
+| Which tty the program gets | `tty = never \| auto \| require` in the action, vetoed/forced by policy over the client's request |
+| Which machine the request came from | the server, from the ssh client's argv — **never** from the client |
+| Timeout, cleanup | the action's `timeout`, then `SIGTERM`/`SIGKILL` to the whole process group |
+
+## Env handed to every action
+
+Parsed from the peer ssh client's argv and `ssh -G`:
+
+| Var | Example | Meaning |
+| --- | --- | --- |
+| `BATON_ACTION` | `open-url` | action name |
+| `BATON_TARGET` | `dev` | destination **as typed** on the ssh command line |
+| `BATON_HOST` / `BATON_PORT` / `BATON_USER` | `10.0.0.5` / `22` / `me` | resolved via `ssh -G` |
+| `BATON_PROXY_JUMP` | `jump1` | resolved `ProxyJump`, if any |
+| `BATON_SSH_CFG` | `/run/user/1000/herdr/ssh/config` | `-F` from the client's argv |
+| `BATON_SSH_CTL` | `/run/user/1000/herdr/ctl` | `-S` (live ControlMaster socket) |
+| `BATON_SSH_PORT` | `2222` | `-p` from the client's argv |
+| `BATON_PEER_PID` | `4711` | pid of the ssh client that owns the tunnel |
+
+So an action can move data without any extra handshake — this is the whole
+point of parsing the ssh argv:
+
+```bash
+# actions/rsync.sh  (sketch)
+exec rsync -a --info=progress2 \
+    -e "ssh -F ${BATON_SSH_CFG:?} -S ${BATON_SSH_CTL:?} -p ${BATON_SSH_PORT:?}" \
+    "${BATON_TARGET}:$1" "$2"
+```
+
+`-S` reuses the authenticated master: one crypto layer, no new login, and
+`rsync`s delta/partial/metadata behaviour comes for free.
+
+## Action config
+
+```toml
+[actions.open-url]
+program = "~/.config/baton/actions/open-url.sh"   # absolute after ~ expansion
+tty     = "never"                                  # never | auto | require
+timeout = "30s"                                    # 30s / 5m / 1h / 2h30m
+```
+
+Anything that needs a window detaches itself (`setsid … & exit 0`) instead of
+asking baton for a "local UI mode": a transport should not know about windows.
+
+## Protocol (v1)
+
+Length-prefixed msgpack frames over a unix socket; one invocation per
+connection. See `src/proto.rs`.
+
+```
+C→S  Hello { proto, action, args, want_tty, cols, rows, term }
+S→C  Ready { proto, tty, pid, peer_pid, server_host, target{…}, actions }
+C→S  Cancel                     (client got SIGINT, or gave up)
+S→C  Stdout{bytes} / Stderr{bytes}      raw, unbuffered, no UTF-8 checks
+S→C  Exit { code | signal }
+S→C  Error { code, message }    unknown_action | needs_tty | proto | …
+```
+
+`Stdout`/`Stderr` are separate frames so `2>/dev/null`, `$(…)` and `&&` behave
+exactly like they would with `ssh`. Exit status is `code`, or `128+signal`.
+
+Action name `__info` answers identity only (used by `baton list` / `doctor`).
+
+## Status
+
+Working: pipes streaming, separated streams, exit codes, timeouts with process
+group cleanup, client-side cancel, per-connection ssh identity (`SO_PEERCRED` +
+`/proc/<pid>/cmdline` + `ssh -G`), audit log, `list`/`doctor`.
+
+Not yet: pty actions (`tty = require` returns `tty_unsupported`), per-argument
+validation (v0.1 trusts the remote side), `Event` push, connection multiplexing,
+macOS argv reading (`KERN_PROCARGS2`), Windows.
+
+The trust model in v0.1: **the remote side is trusted** — it can call any
+configured action with any argv, and the action decides what is safe. If you
+ever run this towards a host you do not fully control, add per-action argument
+validation before anything else.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| whatever the action returns | normal |
+| 64 | action needs a tty, client has none |
+| 65 | unknown action |
+| 65/66/67 | (client) bad argv / no socket / protocol or server refusal |
+| 124 | the action timed out and its process group was taken down |
+| 128+n | action killed by signal n |

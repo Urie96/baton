@@ -1,0 +1,19 @@
+# Add to ~/.ssh/config on the machine with the screen (the baton server side).
+#
+# `%C` is a hash of (local hostname, remote host, port, user): one socket per
+# (machine, target) pair, stable across reconnects, distinct between machines.
+# `StreamLocalBindUnlink` clears a stale socket left by a crashed session.
+#
+# Keep the path short: the sshd side limit is ~104 bytes and `%C` is already 40.
+
+Host *
+    RemoteForward /tmp/baton-%C.sock /run/user/1000/baton.sock
+    StreamLocalBindUnlink yes
+
+# If your local socket is not the default, say so per Host instead:
+# Host dev
+#     RemoteForward /tmp/baton-%C.sock ~/.local/state/baton/baton.sock
+
+# Caveat: `Host *` makes every ssh try to bind this path, including github.com,
+# which cannot forward; you will see one harmless warning per such connection.
+# If that bothers you, list your real hosts instead of using `Host *`.

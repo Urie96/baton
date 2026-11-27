@@ -1,0 +1,231 @@
+//! The remote side: find the socket the tunnel exposed, send one request, and
+//! forward the streams back so the caller sees a normal command.
+
+use crate::proto::{self, ErrMsg, Exit, Hello, Ready, C2S, PROTO, S2C};
+use anyhow::{anyhow, bail, Context, Result};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
+use tokio::net::UnixStream;
+use tokio::sync::Mutex;
+
+pub struct Run {
+    pub action: String,
+    pub args: Vec<String>,
+    pub socket: Option<PathBuf>,
+    /// `None` means "ask for a tty only if I have one".
+    pub tty: Option<bool>,
+}
+
+pub async fn run(run: Run) -> Result<i32> {
+    let (path, others) = discover(run.socket)?;
+    if !others.is_empty() {
+        eprintln!(
+            "baton: note: {} other baton socket(s) also visible: {}",
+            others.len(),
+            others
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let mut stream = UnixStream::connect(&path)
+        .await
+        .with_context(|| format!("connecting to {}", path.display()))?;
+
+    let want_tty = run.tty.unwrap_or_else(|| stdin_is_tty() && stdout_is_tty());
+    let (cols, rows) = winsize().unwrap_or((0, 0));
+    let hello = C2S::Hello(Hello {
+        proto: PROTO,
+        action: run.action,
+        args: run.args,
+        want_tty,
+        cols,
+        rows,
+        term: std::env::var("TERM").ok(),
+    });
+    proto::write_frame(&mut stream, &hello).await?;
+
+    // The socket is split so Ctrl-C can send `Cancel` while the main loop keeps
+    // reading: that lets the server kill the process group and report an exit.
+    let (mut rd, wr) = stream.into_split();
+    let writer = Arc::new(Mutex::new(wr));
+    let canceller = writer.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let mut wr = canceller.lock().await;
+            let _ = proto::write_frame(&mut *wr, &C2S::Cancel).await;
+        }
+    });
+
+    loop {
+        let msg: S2C = match proto::read_frame(&mut rd).await {
+            Ok(msg) => msg,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                bail!("server closed the connection without an exit status")
+            }
+            Err(e) => return Err(e).context("reading from the server"),
+        };
+        match msg {
+            S2C::Ready(ready) => {
+                if ready.proto != PROTO {
+                    bail!("server speaks proto {} (we speak {PROTO})", ready.proto);
+                }
+            }
+            S2C::Stdout(data) => {
+                let mut out = tokio::io::stdout();
+                out.write_all(&data).await?;
+                out.flush().await?;
+            }
+            S2C::Stderr(data) => {
+                let mut err = tokio::io::stderr();
+                err.write_all(&data).await?;
+                err.flush().await?;
+            }
+            S2C::Exit(exit) => return Ok(exit_code(&exit)),
+            S2C::Error(ErrMsg { code, message }) => {
+                eprintln!("baton: {message}");
+                return Ok(match code.as_str() {
+                    "needs_tty" => 64,
+                    "unknown_action" => 65,
+                    "proto" => 67,
+                    "tty_unsupported" => 68,
+                    _ => 67,
+                });
+            }
+        }
+    }
+}
+
+/// `baton list` / `baton doctor`: ask identity-only questions, run nothing.
+pub async fn info(socket: Option<PathBuf>) -> Result<Vec<(PathBuf, Ready)>> {
+    let (path, others) = discover(socket)?;
+    let mut out = Vec::new();
+    for candidate in std::iter::once(path).chain(others) {
+        match ask_info(&candidate).await {
+            Ok(ready) => out.push((candidate, ready)),
+            Err(e) => eprintln!("baton: {}: {e}", candidate.display()),
+        }
+    }
+    Ok(out)
+}
+
+async fn ask_info(path: &Path) -> Result<Ready> {
+    let mut stream = UnixStream::connect(path).await?;
+    let hello = C2S::Hello(Hello {
+        proto: PROTO,
+        action: crate::server::INFO_ACTION.to_string(),
+        args: Vec::new(),
+        want_tty: false,
+        cols: 0,
+        rows: 0,
+        term: None,
+    });
+    proto::write_frame(&mut stream, &hello).await?;
+    loop {
+        match proto::read_frame::<_, S2C>(&mut stream).await? {
+            S2C::Ready(ready) => return Ok(ready),
+            S2C::Error(ErrMsg { message, .. }) => return Err(anyhow!(message)),
+            S2C::Exit(_) => bail!("server answered with no identity"),
+            _ => continue,
+        }
+    }
+}
+
+fn exit_code(exit: &Exit) -> i32 {
+    if exit.timed_out {
+        return 124;
+    }
+    if let Some(code) = exit.code {
+        return code;
+    }
+    match exit.signal {
+        Some(sig) => 128 + sig,
+        None => 1,
+    }
+}
+
+/// `$BATON_SOCKET`, then `--socket`, then the tunnels visible in `$TMPDIR`.
+/// Anything ambiguous is an error: silently picking one wastes hours.
+fn discover(explicit: Option<PathBuf>) -> Result<(PathBuf, Vec<PathBuf>)> {
+    if let Some(path) = explicit {
+        return Ok((path, Vec::new()));
+    }
+    if let Some(value) = std::env::var_os("BATON_SOCKET") {
+        return Ok((PathBuf::from(value), Vec::new()));
+    }
+    let mut found = scan_tunnels();
+    if found.is_empty() {
+        bail!(
+            "no baton socket found in {}. Is the reverse tunnel up? \
+             (Host block needs: RemoteForward {}/baton-%C.sock <local socket>) \
+             or set BATON_SOCKET.",
+            tmpdir().display(),
+            tmpdir().display()
+        );
+    }
+    // Newest first: the tunnel just created is the one you are sitting in.
+    found.sort_by_key(|p| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    });
+    found.reverse();
+    let first = found.remove(0);
+    Ok((first, found))
+}
+
+fn scan_tunnels() -> Vec<PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+    let dir = tmpdir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("baton-") || !name.ends_with(".sock") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_socket() {
+            continue;
+        }
+        out.push(path);
+    }
+    out
+}
+
+fn tmpdir() -> PathBuf {
+    std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+#[cfg(unix)]
+fn stdin_is_tty() -> bool {
+    unsafe { libc::isatty(0) == 1 }
+}
+
+#[cfg(unix)]
+fn stdout_is_tty() -> bool {
+    unsafe { libc::isatty(1) == 1 }
+}
+
+#[cfg(unix)]
+fn winsize() -> Option<(u16, u16)> {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) };
+    if rc != 0 || ws.ws_col == 0 {
+        return None;
+    }
+    Some((ws.ws_col, ws.ws_row))
+}
