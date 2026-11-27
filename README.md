@@ -53,7 +53,7 @@ cp actions/open-url.sh       ~/.config/baton/actions/open-url.sh
 chmod +x ~/.config/baton/actions/open-url.sh
 
 baton serve            # leave it running; it prints the socket path
-baton doctor           # in another shell: config, socket, actions, identity
+baton doctor           # config, socket, actions, identity — works on either side
 ```
 
 **Same local machine**, in `~/.ssh/config`:
@@ -85,6 +85,44 @@ or via `--socket` / `$BATON_SOCKET`. When more than one is visible it says
 which one answered and which host its server runs on, instead of guessing
 silently — several machines can forward to the same remote host, and their
 endpoints are not interchangeable.
+
+### Not guessing at all: `$BATON_SOCKET`
+
+Scanning is a fallback. If the remote sshd has `AcceptEnv BATON_SOCKET` and the
+client's `~/.ssh/config` carries the *same* path as an environment variable:
+
+```conf
+Host *
+    RemoteForward /tmp/baton-%n-%C.sock /run/user/1000/baton.sock
+    SetEnv        BATON_SOCKET=/tmp/baton-%n-%C.sock
+```
+
+then this session's shell already knows its own endpoint, because sshd put it
+there:
+
+```bash
+ssh dev 'echo $BATON_SOCKET'      # /tmp/baton-dev-<hash>.sock
+```
+
+`SetEnv` and `RemoteForward` expand `%C` identically, so the two paths match by
+construction. `--socket` still wins, then `$BATON_SOCKET`, then the scan — and
+`baton doctor` prints which of the three produced the path, so a forwarding bug
+is one command away from being a wrong path vs. a dropped variable.
+
+`AcceptEnv` is the only server-side requirement, once, as root. It takes name
+patterns and is allowed inside `Match`, so grant the exact name to the users who
+need it instead of opening `BATON_*`:
+
+```conf
+Match User me
+    AcceptEnv BATON_SOCKET
+```
+
+Two caveats. Over a shared ControlMaster the `SetEnv` value comes from the
+master (the first invocation), not from the current one — harmless for `%C`,
+fatal for a per-invocation `${VAR}`. And `$BATON_SOCKET` is a *hint*, like the
+tunnel name: the server still decides who the peer is from `SO_PEERCRED` and
+the ssh client's argv, never from anything the remote side says about itself.
 
 If `baton run` reports *the tunnel is up but nothing behind it answered*, the
 `RemoteForward` destination and the server's socket are two different paths:

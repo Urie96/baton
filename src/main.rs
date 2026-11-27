@@ -99,6 +99,12 @@ async fn main() -> Result<()> {
                 println!("no baton sockets found");
                 return Ok(());
             }
+            // A fixed path is worth saying out loud: it explains why only one
+            // endpoint was contacted even though several machines may be
+            // forwarding to this host.
+            if let Some(source) = seen.source.filter(|s| *s != client::Source::Scan) {
+                println!("socket     fixed by {}", source.label());
+            }
             if !seen.dead.is_empty() {
                 println!(
                     "({} dead endpoint(s) skipped: reconnect creates a fresh one)",
@@ -130,38 +136,96 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Doctor => {
-            let cfg = config::Config::load(&config_path)?;
-            let socket = cli.socket.clone().unwrap_or_else(|| cfg.socket_path());
-            println!("config     {}", config_path.display());
-            println!("socket     {}", socket.display());
-            println!("audit      {}", cfg.audit_path().display());
-            println!(
-                "actions    {}",
-                cfg.actions.keys().cloned().collect::<Vec<_>>().join(" ")
-            );
-            let state = match std::os::unix::net::UnixStream::connect(&socket) {
-                Ok(_) => "listening",
-                Err(_) => "not listening (start `baton serve`)",
-            };
-            println!("server     {state}");
-            match client::info(Some(socket)).await {
-                Ok(seen) => {
-                    for (_, ready) in seen.alive {
-                        println!(
-                            "identity   peer_pid={:?} target={:?} host={:?}",
-                            ready.peer_pid,
-                            ready.target.as_ref().and_then(|t| t.typed.clone()),
-                            ready.target.as_ref().and_then(|t| t.host.clone()),
-                        );
-                        if let Some(note) = &ready.identity_note {
-                            println!("           {note}");
-                        }
-                    }
-                }
-                Err(e) => println!("identity   {e}"),
+        Command::Doctor => doctor(config_path, cli.socket).await,
+    }
+}
+
+/// `baton doctor` has to be useful on both sides of the tunnel: on the machine
+/// with the screen (it has a `baton.toml` and a `baton serve`) and on the
+/// machine whose shell calls `baton run` (it has neither — only a socket that
+/// its own ssh created). The `env` line is the one that answers "did SetEnv and
+/// AcceptEnv actually take effect on this connection?".
+async fn doctor(config_path: PathBuf, socket_flag: Option<PathBuf>) -> Result<()> {
+    let env = std::env::var_os("BATON_SOCKET");
+    match &env {
+        Some(value) if !value.is_empty() => {
+            println!("env        BATON_SOCKET={}", PathBuf::from(value).display())
+        }
+        Some(_) => println!(
+            "env        BATON_SOCKET set but empty \
+             (sshd without `AcceptEnv BATON_SOCKET` drops the request)"
+        ),
+        None => println!(
+            "env        BATON_SOCKET unset \
+             (`SetEnv BATON_SOCKET=…` in ~/.ssh/config, plus `AcceptEnv BATON_SOCKET`)"
+        ),
+    }
+
+    let cfg = config::Config::load(&config_path)?;
+    // The config is what `serve` reads; the client never touches it. So its
+    // presence is also how we tell which side of the tunnel we are on.
+    let local = config_path.exists();
+    let serve = socket_flag
+        .clone()
+        .unwrap_or_else(|| cfg.socket_path());
+
+    if local {
+        println!("config     {}", config_path.display());
+        let state = match std::os::unix::net::UnixStream::connect(&serve) {
+            Ok(_) => "listening",
+            Err(_) => "not listening (start `baton serve`)",
+        };
+        println!("serve      {}  {state}", serve.display());
+        println!("audit      {}", cfg.audit_path().display());
+        println!(
+            "actions    {}",
+            cfg.actions.keys().cloned().collect::<Vec<_>>().join(" ")
+        );
+        match client::info(Some(serve)).await {
+            Ok(seen) => print_identity(&seen),
+            Err(e) => println!("identity   {e}"),
+        }
+        return Ok(());
+    }
+
+    // The remote side: name the socket and where its path came from, because
+    // that is exactly what makes several forwarding machines unambiguous.
+    match client::info(socket_flag).await {
+        Ok(seen) => {
+            let source = seen.source.map(|s| s.label()).unwrap_or("nowhere");
+            for (path, _) in &seen.alive {
+                println!("socket     {}  from {source}", path.display());
             }
-            Ok(())
+            for path in &seen.dead {
+                println!(
+                    "socket     {}  from {source}  (dead: nothing answered)",
+                    path.display()
+                );
+            }
+            print_identity(&seen);
+            if seen.source == Some(client::Source::Scan) && !seen.is_empty() {
+                println!(
+                    "note       chosen by newest mtime, not by this ssh connection; \
+                     `SetEnv BATON_SOCKET` removes the guess"
+                );
+            }
+        }
+        Err(e) => println!("socket     {e}"),
+    }
+    Ok(())
+}
+
+fn print_identity(seen: &client::Found) {
+    for (_, ready) in &seen.alive {
+        println!(
+            "identity   peer_pid={:?} target={:?} host={:?} on {}",
+            ready.peer_pid,
+            ready.target.as_ref().and_then(|t| t.typed.clone()),
+            ready.target.as_ref().and_then(|t| t.host.clone()),
+            ready.server_host.as_deref().unwrap_or("?"),
+        );
+        if let Some(note) = &ready.identity_note {
+            println!("           {note}");
         }
     }
 }

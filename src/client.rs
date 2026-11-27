@@ -19,10 +19,52 @@ pub struct Run {
     pub tty: Option<bool>,
 }
 
+/// Where the socket path came from. `list` and `doctor` print it, because "the
+/// tunnel is up but I am looking at the wrong one" is the failure mode this
+/// project exists to make visible instead of mysterious.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// `--socket` on this command line.
+    Flag,
+    /// `$BATON_SOCKET`: `SetEnv` in ~/.ssh/config, accepted by sshd, so the
+    /// path arrived over the connection that created it.
+    Env,
+    /// `$TMPDIR/baton-*.sock`, newest first. A guess, possibly across machines.
+    Scan,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Flag => "--socket",
+            Source::Env => "$BATON_SOCKET",
+            Source::Scan => "scanned",
+        }
+    }
+}
+
+/// One primary path plus the fallbacks, and where they came from.
+#[derive(Debug)]
+pub struct Discovered {
+    pub primary: PathBuf,
+    pub others: Vec<PathBuf>,
+    pub source: Source,
+}
+
+impl Discovered {
+    fn single(primary: PathBuf, source: Source) -> Self {
+        Discovered {
+            primary,
+            others: Vec::new(),
+            source,
+        }
+    }
+}
+
 pub async fn run(run: Run) -> Result<i32> {
-    let (primary, others) = discover(run.socket.clone())?;
-    let candidates: Vec<PathBuf> = std::iter::once(primary)
-        .chain(others.iter().cloned())
+    let found = discover(run.socket.clone())?;
+    let candidates: Vec<PathBuf> = std::iter::once(found.primary.clone())
+        .chain(found.others.iter().cloned())
         .collect();
     // More than one tunnel means more than one ssh client may be forwarding to
     // this host; they are not interchangeable, so say which one answered
@@ -49,15 +91,23 @@ pub async fn run(run: Run) -> Result<i32> {
         match UnixStream::connect(path).await {
             Ok(stream) => return session(stream, path, &run, announce).await,
             Err(e) => {
-                let hint = match e.kind() {
-                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe => {
-                        " (the tunnel is up but nothing is behind it: is `baton serve` running \
-                         on the machine that owns the ssh client?)"
+                // A path from `$BATON_SOCKET` was chosen by this session's ssh,
+                // not by a race against other machines, so the things worth
+                // checking are the two directives that have to agree.
+                let hint = if found.source == Source::Env {
+                    " (from $BATON_SOCKET: it must name the same file as RemoteForward in \
+                     ~/.ssh/config, and sshd needs `AcceptEnv BATON_SOCKET`)"
+                } else {
+                    match e.kind() {
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe => {
+                            " (the tunnel is up but nothing is behind it: is `baton serve` running \
+                             on the machine that owns the ssh client?)"
+                        }
+                        std::io::ErrorKind::ConnectionRefused => {
+                            " (dead tunnel endpoint; reconnect creates a fresh one)"
+                        }
+                        _ => "",
                     }
-                    std::io::ErrorKind::ConnectionRefused => {
-                        " (dead tunnel endpoint; reconnect creates a fresh one)"
-                    }
-                    _ => "",
                 };
                 if index + 1 < candidates.len() {
                     eprintln!("baton: {}: {e}{hint}; skipping", path.display());
@@ -184,6 +234,8 @@ fn tunnel_dead(path: &Path, e: std::io::Error) -> anyhow::Error {
 pub struct Found {
     pub alive: Vec<(PathBuf, Ready)>,
     pub dead: Vec<PathBuf>,
+    /// Where the attempted path(s) came from; `None` when there were none.
+    pub source: Option<Source>,
 }
 
 impl Found {
@@ -237,9 +289,12 @@ fn start_pty_pumps(writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>) {
 
 /// `baton list` / `baton doctor`: ask identity-only questions, run nothing.
 pub async fn info(socket: Option<PathBuf>) -> Result<Found> {
-    let (path, others) = discover(socket)?;
-    let mut found = Found::default();
-    for candidate in std::iter::once(path).chain(others) {
+    let discovered = discover(socket)?;
+    let mut found = Found {
+        source: Some(discovered.source),
+        ..Found::default()
+    };
+    for candidate in std::iter::once(discovered.primary).chain(discovered.others) {
         match ask_info(&candidate).await {
             Ok(ready) => found.alive.push((candidate, ready)),
             Err(_) => found.dead.push(candidate),
@@ -314,21 +369,35 @@ fn exit_code(exit: &Exit) -> i32 {
     }
 }
 
-/// `$BATON_SOCKET`, then `--socket`, then the tunnels visible in `$TMPDIR`.
+/// `--socket`, then `$BATON_SOCKET`, then the tunnels visible in `$TMPDIR`.
 /// Anything ambiguous is an error: silently picking one wastes hours.
-fn discover(explicit: Option<PathBuf>) -> Result<(PathBuf, Vec<PathBuf>)> {
+pub fn discover(explicit: Option<PathBuf>) -> Result<Discovered> {
+    resolve(explicit, std::env::var_os("BATON_SOCKET"), scan_tunnels)
+}
+
+/// The resolution itself, with the environment passed in so it can be tested
+/// without mutating this process's env (see the tests at the bottom).
+fn resolve(
+    explicit: Option<PathBuf>,
+    env: Option<std::ffi::OsString>,
+    scan: impl FnOnce() -> Vec<PathBuf>,
+) -> Result<Discovered> {
     if let Some(path) = explicit {
-        return Ok((path, Vec::new()));
+        return Ok(Discovered::single(path, Source::Flag));
     }
-    if let Some(value) = std::env::var_os("BATON_SOCKET") {
-        return Ok((PathBuf::from(value), Vec::new()));
+    // An empty value is not a path. It means `SendEnv` of an unset variable, or
+    // `AcceptEnv` missing on sshd after `SetEnv` sent one; `doctor` shows the
+    // raw value, so falling back to the scan here is the least surprising thing.
+    if let Some(value) = env.filter(|v| !v.is_empty()) {
+        return Ok(Discovered::single(PathBuf::from(value), Source::Env));
     }
-    let mut found = scan_tunnels();
+    let mut found = scan();
     if found.is_empty() {
         bail!(
             "no baton socket found in {}. Is the reverse tunnel up? \
              (Host block needs: RemoteForward {}/baton-%n-%C.sock <local socket>) \
-             or set BATON_SOCKET.",
+             or set BATON_SOCKET (`SetEnv BATON_SOCKET=<same path>` plus \
+             `AcceptEnv BATON_SOCKET` on sshd).",
             tmpdir().display(),
             tmpdir().display()
         );
@@ -343,8 +412,12 @@ fn discover(explicit: Option<PathBuf>) -> Result<(PathBuf, Vec<PathBuf>)> {
             .unwrap_or(0)
     });
     found.reverse();
-    let first = found.remove(0);
-    Ok((first, found))
+    let primary = found.remove(0);
+    Ok(Discovered {
+        primary,
+        others: found,
+        source: Source::Scan,
+    })
 }
 
 fn scan_tunnels() -> Vec<PathBuf> {
@@ -380,8 +453,49 @@ fn tmpdir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use super::{resolve, Source};
     use super::target_hint;
-    use std::path::Path;
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    fn scanned(items: &[&str]) -> Vec<PathBuf> {
+        items.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn flag_beats_env_and_env_beats_scanning() {
+        let d = resolve(
+            Some("/tmp/flag.sock".into()),
+            Some("/tmp/env.sock".into()),
+            || scanned(&["/tmp/scanned.sock"]),
+        )
+        .unwrap();
+        assert_eq!(d.primary, Path::new("/tmp/flag.sock"));
+        assert_eq!(d.source, Source::Flag);
+        assert!(d.others.is_empty());
+
+        // No scan happens at all when the ssh told us where to go.
+        let d = resolve(None, Some("/tmp/env.sock".into()), || {
+            panic!("must not scan when $BATON_SOCKET is set")
+        })
+        .unwrap();
+        assert_eq!(d.primary, Path::new("/tmp/env.sock"));
+        assert_eq!(d.source, Source::Env);
+    }
+
+    #[test]
+    fn an_empty_env_value_falls_back_to_scanning() {
+        let d = resolve(None, Some(OsString::new()), || scanned(&["/tmp/a.sock"])).unwrap();
+        assert_eq!(d.primary, Path::new("/tmp/a.sock"));
+        assert_eq!(d.source, Source::Scan);
+    }
+
+    #[test]
+    fn nothing_found_is_an_error_that_names_both_halves() {
+        let err = resolve(None, None, Vec::new).unwrap_err().to_string();
+        assert!(err.contains("RemoteForward"), "{err}");
+        assert!(err.contains("AcceptEnv"), "{err}");
+    }
 
     #[test]
     fn the_tunnel_name_is_the_destination() {

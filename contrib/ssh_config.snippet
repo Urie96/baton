@@ -13,6 +13,21 @@ Host *
     RemoteForward /tmp/baton-%n-%C.sock /run/user/1000/baton.sock
     StreamLocalBindUnlink yes
 
+# Optional, and strictly better when you run several machines into one host:
+# send the very same path down this connection as an environment variable, so
+# the remote `baton run` does not have to guess among several `baton-*.sock`
+# files. Needs `AcceptEnv BATON_SOCKET` in sshd_config on the remote (root,
+# once) and OpenSSH 10.0+ for the %-tokens inside SetEnv.
+#
+#     SetEnv BATON_SOCKET=/tmp/baton-%n-%C.sock
+#
+# `SetEnv` and `RemoteForward` expand %C identically, so the two paths match by
+# construction. Check it with `ssh dev 'echo $BATON_SOCKET'` and then
+# `baton doctor` on the remote; when the variable is missing, sshd dropped it.
+# Over a shared ControlMaster the value comes from the master (the first
+# invocation), which is fine because %C is the same for all its sessions — but
+# it means a per-invocation ${VAR} would not work.
+
 # If your local socket is not the default, say so per Host instead. The `%n`
 # prefix is what carries the identity, so keep it:
 # Host dev
