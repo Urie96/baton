@@ -58,6 +58,8 @@ pub struct Ready {
     pub actions: Vec<String>,
     /// Echo of the action being answered (`__info` for identity queries).
     pub request: String,
+    /// Set when the identity is empty or partial, and why.
+    pub identity_note: Option<String>,
 }
 
 /// How the server reached the local machine: parsed from the ssh client's
@@ -164,6 +166,7 @@ mod tests {
             }),
             actions: vec!["open-url".into()],
             request: "open-url".into(),
+            identity_note: None,
         });
         let body = rmp_serde::to_vec(&msg).unwrap();
         let back: S2C = rmp_serde::from_slice(&body).unwrap();

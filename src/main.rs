@@ -113,6 +113,9 @@ async fn main() -> Result<()> {
                     ready.actions.len(),
                     ready.actions.join(" ")
                 );
+                if let Some(note) = &ready.identity_note {
+                    println!("    identity: {note}");
+                }
             }
             Ok(())
         }
@@ -140,6 +143,9 @@ async fn main() -> Result<()> {
                             ready.target.as_ref().and_then(|t| t.typed.clone()),
                             ready.target.as_ref().and_then(|t| t.host.clone()),
                         );
+                        if let Some(note) = &ready.identity_note {
+                            println!("           {note}");
+                        }
                     }
                 }
                 Err(e) => println!("identity   {e}"),

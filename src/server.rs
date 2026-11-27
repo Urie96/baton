@@ -78,10 +78,15 @@ async fn handle(stream: UnixStream, config: Arc<Config>) -> Result<()> {
         ));
     }
     log(&format!(
-        "connection from pid {:?} ({:?}) target={:?}",
+        "connection from pid {:?} ({:?}) target={:?}{}",
         identity.peer_pid,
         identity.peer_exe,
-        identity.ssh.as_ref().and_then(|s| s.target.clone())
+        identity.ssh.as_ref().and_then(|s| s.target.clone()),
+        identity
+            .note
+            .as_ref()
+            .map(|n| format!(" — {n}"))
+            .unwrap_or_default()
     ));
 
     let (mut rd, wr) = stream.into_split();
@@ -302,6 +307,7 @@ fn ready(
         }),
         actions: names(config),
         request: hello.action.clone(),
+        identity_note: identity.note.clone(),
     }
 }
 

@@ -42,24 +42,49 @@ pub struct Identity {
     pub peer_exe: Option<String>,
     pub ssh: Option<SshArgs>,
     pub resolved: Option<Resolved>,
+    /// Why the identity is empty or partial. Surfaced by `baton list`/`doctor`
+    /// and the server log: a silent empty identity costs hours to debug.
+    pub note: Option<String>,
 }
 
 impl Identity {
     /// Best-effort: every step degrades to `None` instead of failing the call.
     pub async fn for_peer(stream: &tokio::net::UnixStream) -> Self {
         let mut id = Identity::default();
-        let Ok(pid) = peer_pid(stream) else { return id };
+        let pid = match peer_pid(stream) {
+            Ok(pid) => pid,
+            Err(e) => {
+                id.note = Some(format!("peer credentials unavailable: {e}"));
+                return id;
+            }
+        };
         id.peer_pid = Some(pid);
         id.peer_exe = exe_name(pid);
-        let Some(argv) = cmdline(pid) else { return id };
+        let Some(argv) = cmdline(pid) else {
+            id.note = Some(format!("cannot read the command line of pid {pid}"));
+            return id;
+        };
         // Only an ssh client tells us which machine we are talking to; anything
         // else (a local `baton run`, a test harness) simply has no identity.
         if !looks_like_ssh(id.peer_exe.as_deref(), argv.first().map(String::as_str)) {
+            id.note = Some(format!(
+                "peer pid {pid} is {:?} (argv0 {:?}), not an ssh client",
+                id.peer_exe,
+                argv.first()
+            ));
             return id;
         }
         let ssh = parse_ssh_argv(&argv);
         if ssh.target.is_some() {
             id.resolved = resolve(&ssh).await;
+            if id.resolved.is_none() {
+                id.note = Some(format!(
+                    "ssh -G failed for target {:?}; host/port stay empty",
+                    ssh.target
+                ));
+            }
+        } else {
+            id.note = Some(format!("no destination in the peer argv: {argv:?}"));
         }
         id.ssh = Some(ssh);
         id
@@ -259,10 +284,55 @@ fn cmdline(pid: i32) -> Option<Vec<String>> {
 }
 
 #[cfg(target_os = "macos")]
-fn cmdline(_pid: i32) -> Option<Vec<String>> {
-    // TODO: KERN_PROCARGS2 via sysctl. Returning None only costs the identity,
-    // never a call, so a stub is safe until someone needs it on macOS.
-    None
+fn cmdline(pid: i32) -> Option<Vec<String>> {
+    // KERN_PROCARGS2 lays out: argc (i32), exec_path, NUL padding, argv[0..argc].
+    // Same-uid processes are readable; anything else is not, and we degrade.
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size: libc::size_t = 0;
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size < 5 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
+    if argc <= 0 || argc > 4096 {
+        return None;
+    }
+    let mut rest = &buf[4..];
+    let end = rest.iter().position(|b| *b == 0)?; // exec path
+    rest = &rest[end + 1..];
+    while rest.first() == Some(&0) {
+        rest = &rest[1..];
+    }
+    let mut out = Vec::new();
+    for _ in 0..argc {
+        let end = rest.iter().position(|b| *b == 0)?;
+        out.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+        rest = &rest[end + 1..];
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 #[cfg(target_os = "linux")]
