@@ -6,6 +6,7 @@ mod client;
 mod config;
 mod identity;
 mod proto;
+mod pty;
 mod server;
 
 #[derive(Parser)]

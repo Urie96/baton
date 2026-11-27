@@ -130,6 +130,14 @@ timeout = "30s"                                    # 30s / 5m / 1h / 2h30m
 Anything that needs a window detaches itself (`setsid … & exit 0`) instead of
 asking baton for a "local UI mode": a transport should not know about windows.
 
+## Version skew
+
+Both sides must run the **same build** (`baton --version` on each). Frames use
+named msgpack with every field defaulted, so a peer that merely predates a new
+field keeps working; a peer from before the named encoding cannot be read at
+all, and then the server answers with `Error{code:"hello_format"}` and the
+client says so instead of reporting a bare "early eof".
+
 ## Protocol (v1)
 
 Length-prefixed msgpack frames over a unix socket; one invocation per
@@ -153,9 +161,12 @@ Action name `__info` answers identity only (used by `baton list` / `doctor`).
 
 Working: pipes streaming, separated streams, exit codes, timeouts with process
 group cleanup, client-side cancel, per-connection ssh identity (`SO_PEERCRED` +
-`/proc/<pid>/cmdline` + `ssh -G`), audit log, `list`/`doctor`.
+`/proc/<pid>/cmdline` + `ssh -G`), audit log, `list`/`doctor`, and **pty actions**:
+the server allocates a pty (80x24 when the client has no terminal), the child
+gets it as a controlling terminal, keys travel as bytes, `SIGWINCH` becomes a
+`Resize` frame, and the client restores its own termios on the way out.
 
-Not yet: pty actions (`tty = require` returns `tty_unsupported`), per-argument
+Not yet: per-argument
 validation (v0.1 trusts the remote side), `Event` push, connection multiplexing,
 macOS argv reading (`KERN_PROCARGS2`), Windows.
 

@@ -7,7 +7,10 @@
 use crate::config::{Config, Decision};
 use crate::identity::Identity;
 use crate::proto::{self, ErrMsg, Exit, Ready, Target, C2S, PROTO, S2C};
+use crate::pty;
 use anyhow::{anyhow, bail, Context, Result};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -76,7 +79,26 @@ async fn handle(mut stream: UnixStream, config: Arc<Config>) -> Result<()> {
         match tokio::time::timeout(HELLO_TIMEOUT, proto::read_frame::<_, C2S>(&mut stream)).await {
             Ok(Ok(C2S::Hello(hello))) => hello,
             Ok(Ok(C2S::Cancel)) => bail!("client cancelled before its hello"),
-            Ok(Err(e)) => bail!("no hello: {e}"),
+            Ok(Ok(C2S::Stdin(_) | C2S::Resize { .. })) => {
+                bail!("client sent a data frame before its hello")
+            }
+            Ok(Err(e)) => {
+                // Best effort: an unparseable Hello is usually version skew, and the
+                // peer can still read an Error frame. Say what to do about it.
+                let mut stream = stream;
+                let _ = proto::write_frame(
+                    &mut stream,
+                    &S2C::Error(ErrMsg {
+                        code: "hello_format".into(),
+                        message: format!(
+                            "cannot parse the hello ({e}); both sides must run the same baton \
+                         build (server speaks proto {PROTO})"
+                        ),
+                    }),
+                )
+                .await;
+                bail!("no hello: {e}");
+            }
             Err(_) => bail!("no hello within {HELLO_TIMEOUT:?}"),
         };
 
@@ -144,7 +166,7 @@ async fn handle(mut stream: UnixStream, config: Arc<Config>) -> Result<()> {
     };
 
     // The client asks, the policy decides.
-    match action.tty.decide(hello.want_tty) {
+    let wants_pty = match action.tty.decide(hello.want_tty) {
         Decision::RefusedNeedsTty => {
             let _ = tx
                 .send(S2C::Error(ErrMsg {
@@ -156,43 +178,37 @@ async fn handle(mut stream: UnixStream, config: Arc<Config>) -> Result<()> {
             let _ = writer.await;
             return Ok(());
         }
-        Decision::Yes => {
-            // v1 streams pipes only; the pty path lands next.
-            let _ = tx
-                .send(S2C::Error(ErrMsg {
-                    code: "tty_unsupported".into(),
-                    message: "pty actions are not implemented yet".into(),
-                }))
-                .await;
-            drop(tx);
-            let _ = writer.await;
-            return Ok(());
-        }
-        Decision::No => {}
-    }
+        Decision::Yes => true,
+        Decision::No => false,
+    };
 
     let program = action.program_path();
     check_program(&program)?;
 
-    let mut cmd = tokio::process::Command::new(&program);
-    cmd.args(&hello.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("BATON_ACTION", &hello.action)
-        .env("BATON_PROTO", PROTO.to_string());
-    for (key, value) in identity.env() {
-        cmd.env(key, value);
-    }
-    if let Some(term) = &hello.term {
-        cmd.env("TERM", term);
-    }
-    #[cfg(unix)]
-    cmd.process_group(0); // its own group: one kill takes the whole tree down
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawning {}", program.display()))?;
+    // The pty is kept alive here: its master fds are what the child's output
+    // arrives on and what the client's keystrokes are written to.
+    let mut master: Option<std::os::fd::OwnedFd> = None;
+    let mut child = if wants_pty {
+        let (cols, rows) = match (hello.cols, hello.rows) {
+            (0, _) | (_, 0) => pty::DEFAULT_SIZE,
+            size => size,
+        };
+        let handle = pty::open(cols, rows).context("allocating a pty")?;
+        let slave_fd = handle.slave.as_raw_fd();
+        let cmd = pty_command(&program, &hello, &identity, slave_fd)?;
+        let child = tokio::process::Command::from(cmd)
+            .spawn()
+            .with_context(|| format!("spawning {}", program.display()))?;
+        // Only the child may hold the slave: the pty reaches EOF when the last
+        // slave fd closes, and a lingering copy in the parent would hang the pump.
+        drop(handle.slave);
+        master = Some(handle.master);
+        child
+    } else {
+        tokio::process::Command::from(plain_command(&program, &hello, &identity))
+            .spawn()
+            .with_context(|| format!("spawning {}", program.display()))?
+    };
     let pid = child.id().unwrap_or(0);
     let pgid = Arc::new(AtomicI32::new(pid as i32));
 
@@ -200,7 +216,7 @@ async fn handle(mut stream: UnixStream, config: Arc<Config>) -> Result<()> {
     let _ = tx
         .send(S2C::Ready(ready(
             &hello,
-            false,
+            wants_pty,
             Some(pid),
             &identity,
             &config,
@@ -208,11 +224,35 @@ async fn handle(mut stream: UnixStream, config: Arc<Config>) -> Result<()> {
         .await;
 
     let mut pumps = Vec::new();
-    if let Some(out) = child.stdout.take() {
-        pumps.push(tokio::spawn(pump(out, tx.clone(), S2C::Stdout)));
-    }
-    if let Some(err) = child.stderr.take() {
-        pumps.push(tokio::spawn(pump(err, tx.clone(), S2C::Stderr)));
+    let mut stdin_tx = None;
+    let master_fd: Option<RawFd> = master.as_ref().map(|m| m.as_raw_fd());
+    if let Some(handle) = &master {
+        // One dup for reads, one for writes: the pty is a single fd, and tokio
+        // wants ownership of each direction.
+        let read = dup_file(handle.as_raw_fd())?;
+        pumps.push(tokio::spawn(pump_pty(
+            tokio::fs::File::from_std(read),
+            tx.clone(),
+        )));
+        let write = dup_file(handle.as_raw_fd())?;
+        let (to_pty, mut from_client) = mpsc::channel::<Vec<u8>>(64);
+        stdin_tx = Some(to_pty);
+        tokio::spawn(async move {
+            let mut write = tokio::fs::File::from_std(write);
+            while let Some(bytes) = from_client.recv().await {
+                use tokio::io::AsyncWriteExt as _;
+                if write.write_all(&bytes).await.is_err() {
+                    break;
+                }
+            }
+        });
+    } else {
+        if let Some(out) = child.stdout.take() {
+            pumps.push(tokio::spawn(pump(out, tx.clone(), S2C::Stdout)));
+        }
+        if let Some(err) = child.stderr.take() {
+            pumps.push(tokio::spawn(pump(err, tx.clone(), S2C::Stderr)));
+        }
     }
 
     // A client that hangs up or cancels takes the process group with it.
@@ -221,6 +261,18 @@ async fn handle(mut stream: UnixStream, config: Arc<Config>) -> Result<()> {
         loop {
             match proto::read_frame::<_, C2S>(&mut rd).await {
                 Ok(C2S::Cancel) => break,
+                Ok(C2S::Stdin(bytes)) => {
+                    if let Some(tx) = &stdin_tx {
+                        if tx.send(bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(C2S::Resize { cols, rows }) => {
+                    if let Some(fd) = master_fd {
+                        pty::set_size(fd, cols, rows);
+                    }
+                }
                 Ok(C2S::Hello(_)) => continue,
                 Err(_) => break,
             }
@@ -243,7 +295,8 @@ async fn handle(mut stream: UnixStream, config: Arc<Config>) -> Result<()> {
     watch.abort();
 
     for pump in pumps {
-        let _ = pump.await;
+        // A finished action must never wait on a stream that will not close.
+        let _ = tokio::time::timeout(KILL_GRACE, pump).await;
     }
 
     #[cfg(unix)]
@@ -315,6 +368,75 @@ async fn write_loop(mut wr: tokio::net::unix::OwnedWriteHalf, mut rx: mpsc::Rece
         }
     }
     let _ = wr.shutdown().await;
+}
+
+/// A pty merges everything into one stream; EIO after the child exits is EOF.
+async fn pump_pty(mut src: tokio::fs::File, tx: mpsc::Sender<S2C>) {
+    use tokio::io::AsyncReadExt as _;
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        match src.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if tx.send(S2C::Pty(buf[..n].to_vec())).await.is_err() {
+                    break;
+                }
+            }
+            Err(e) if pty::is_eof(&e) => break,
+            Err(_) => break,
+        }
+    }
+}
+
+fn dup_file(fd: RawFd) -> io::Result<std::fs::File> {
+    let dup = unsafe { libc::dup(fd) };
+    if dup < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(dup) })
+}
+
+/// A pipe-run action: stdin closed, streams kept apart.
+fn plain_command(
+    program: &Path,
+    hello: &proto::Hello,
+    identity: &Identity,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.stdin(Stdio::null());
+    fill_command(&mut cmd, hello, identity);
+    cmd
+}
+
+/// A tty action: the pty's slave is all three fds, and the child leads the session.
+fn pty_command(
+    program: &Path,
+    hello: &proto::Hello,
+    identity: &Identity,
+    slave: RawFd,
+) -> Result<std::process::Command> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.stdin(Stdio::from(dup_file(slave)?))
+        .stdout(Stdio::from(dup_file(slave)?))
+        .stderr(Stdio::from(dup_file(slave)?));
+    fill_command(&mut cmd, hello, identity);
+    unsafe {
+        use std::os::unix::process::CommandExt as _;
+        cmd.pre_exec(|| pty::claim_controlling_tty());
+    }
+    Ok(cmd)
+}
+
+fn fill_command(cmd: &mut std::process::Command, hello: &proto::Hello, identity: &Identity) {
+    cmd.args(&hello.args)
+        .env("BATON_ACTION", &hello.action)
+        .env("BATON_PROTO", PROTO.to_string());
+    for (key, value) in identity.env() {
+        cmd.env(key, value);
+    }
+    if let Some(term) = &hello.term {
+        cmd.env("TERM", term);
+    }
 }
 
 async fn pump<R>(mut src: R, tx: mpsc::Sender<S2C>, wrap: fn(Vec<u8>) -> S2C)

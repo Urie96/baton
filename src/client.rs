@@ -5,9 +5,11 @@ use crate::proto::{self, ErrMsg, Exit, Hello, Ready, C2S, PROTO, S2C};
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::Mutex;
+
+use crate::pty;
 
 pub struct Run {
     pub action: String,
@@ -44,8 +46,8 @@ pub async fn run(run: Run) -> Result<i32> {
         anyhow!("connecting to {}: {e}{hint}", path.display())
     })?;
 
-    let want_tty = run.tty.unwrap_or_else(|| stdin_is_tty() && stdout_is_tty());
-    let (cols, rows) = winsize().unwrap_or((0, 0));
+    let want_tty = run.tty.unwrap_or_else(|| pty::is_tty(0) && pty::is_tty(1));
+    let (cols, rows) = pty::size(1).unwrap_or((0, 0));
     let hello = C2S::Hello(Hello {
         proto: PROTO,
         action: run.action,
@@ -70,6 +72,10 @@ pub async fn run(run: Run) -> Result<i32> {
         }
     });
 
+    // `_raw` is a guard, not a value: holding it is the point, because its Drop
+    // puts the terminal back however we leave the loop.
+    let mut _raw: Option<pty::RawMode> = None;
+
     loop {
         let msg: S2C = match proto::read_frame(&mut rd).await {
             Ok(msg) => msg,
@@ -83,8 +89,17 @@ pub async fn run(run: Run) -> Result<i32> {
                 if ready.proto != PROTO {
                     bail!("server speaks proto {} (we speak {PROTO})", ready.proto);
                 }
+                if ready.tty {
+                    start_pty_pumps(writer.clone());
+                    _raw = pty::RawMode::enter(0);
+                }
             }
             S2C::Stdout(data) => {
+                let mut out = tokio::io::stdout();
+                out.write_all(&data).await?;
+                out.flush().await?;
+            }
+            S2C::Pty(data) => {
                 let mut out = tokio::io::stdout();
                 out.write_all(&data).await?;
                 out.flush().await?;
@@ -124,6 +139,49 @@ impl Found {
     }
 }
 
+/// Keys upstream and terminal resizes, both as frames. The stdin pump runs even
+/// when stdin is a pipe: `printf 'y\n' | baton run ask --tty` is a real use.
+fn start_pty_pumps(writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>) {
+    let keys = writer.clone();
+    tokio::spawn(async move {
+        let mut stdin = tokio::io::stdin();
+        let mut buf = vec![0u8; 8 * 1024];
+        loop {
+            match stdin.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut wr = keys.lock().await;
+                    if proto::write_frame(&mut *wr, &C2S::Stdin(buf[..n].to_vec()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let sizes = writer;
+    tokio::spawn(async move {
+        let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+        else {
+            return;
+        };
+        while sig.recv().await.is_some() {
+            let (cols, rows) = pty::size(1).unwrap_or((0, 0));
+            let mut wr = sizes.lock().await;
+            if proto::write_frame(&mut *wr, &C2S::Resize { cols, rows })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+}
+
 /// `baton list` / `baton doctor`: ask identity-only questions, run nothing.
 pub async fn info(socket: Option<PathBuf>) -> Result<Found> {
     let (path, others) = discover(socket)?;
@@ -151,7 +209,19 @@ async fn ask_info(path: &Path) -> Result<Ready> {
     });
     proto::write_frame(&mut stream, &hello).await?;
     loop {
-        match proto::read_frame::<_, S2C>(&mut stream).await? {
+        let frame = proto::read_frame::<_, S2C>(&mut stream)
+            .await
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    anyhow!(
+                    "server closed before answering ({e}); are both sides the same baton build? \
+                     compare `baton --version`"
+                )
+                } else {
+                    anyhow!(e)
+                }
+            })?;
+        match frame {
             S2C::Ready(ready) => return Ok(ready),
             S2C::Error(ErrMsg { message, .. }) => return Err(anyhow!(message)),
             S2C::Exit(_) => bail!("server answered with no identity"),
@@ -253,26 +323,6 @@ fn tmpdir() -> PathBuf {
     std::env::var_os("TMPDIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
-}
-
-#[cfg(unix)]
-fn stdin_is_tty() -> bool {
-    unsafe { libc::isatty(0) == 1 }
-}
-
-#[cfg(unix)]
-fn stdout_is_tty() -> bool {
-    unsafe { libc::isatty(1) == 1 }
-}
-
-#[cfg(unix)]
-fn winsize() -> Option<(u16, u16)> {
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) };
-    if rc != 0 || ws.ws_col == 0 {
-        return None;
-    }
-    Some((ws.ws_col, ws.ws_row))
 }
 
 #[cfg(test)]

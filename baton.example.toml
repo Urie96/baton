@@ -16,6 +16,15 @@ program = "~/.config/baton/actions/open-url.sh"
 tty = "never"
 timeout = "30s"
 
+# A tty action: the interface is drawn in the terminal that asked for it (over
+# the tunnel), keystrokes come back as bytes, and the terminal is restored on
+# exit. `tty = "require"` means a caller without a terminal fails immediately
+# instead of getting a confusing "yazi exited 1".
+[actions.pick]
+program = "~/.config/baton/actions/pick.sh"
+tty = "require"
+timeout = "10m"
+
 # Example of a fire-and-forget launcher: the *script* detaches, baton just
 # waits for the script's own exit.
 # [actions.mpv]
