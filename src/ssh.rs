@@ -12,6 +12,7 @@
 //! baton serve --socket $XDG_RUNTIME_DIR/.baton-ssh-<token>.sock   (in-process)
 //! ssh -p 2222 -R /tmp/baton-dev-<token>.sock:$XDG_RUNTIME_DIR/.baton-ssh-<token>.sock \
 //!     -o ControlMaster=no -o ControlPath=none -o ExitOnForwardFailure=yes \
+//!     -o ConnectTimeout=10 -o ConnectionAttempts=2 \
 //!     dev 'env BATON_SOCKET=/tmp/baton-dev-<token>.sock "$SHELL" -c '\''ls -l'\'''
 //! ```
 //!
@@ -95,6 +96,14 @@ pub async fn run(
     cmd.arg("-o").arg("ClearAllForwardings=no");
     // A tunnel that failed to bind is not worth a shell: say so and exit.
     cmd.arg("-o").arg("ExitOnForwardFailure=yes");
+    // A first connect attempt that fails is reported as `strerror(errno)`, and
+    // OpenSSH leaves errno at 0 often enough that the message is
+    // `Undefined error: 0` — no host, no reason, no next step. One retry and a
+    // finite connect timeout turn that into either a connection or a real
+    // error, and cost nothing when the path is healthy.
+    for option in missing_defaults(&text[..at]) {
+        cmd.arg("-o").arg(option);
+    }
     cmd.arg("-R")
         .arg(format!("{}:{}", remote.display(), local.display()));
     if wants_tty(&text[..at], &text[at + 1..]) {
@@ -208,6 +217,64 @@ fn refuse_what_we_cannot_own(options: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Options we add unless the user already gave one: a first `connect()` that
+/// fails on a link that needs a moment (a Wi-Fi that just woke, an ARP entry not
+/// there yet) reads as `Undefined error: 0` and the session never starts, while
+/// the same connection succeeds on the second attempt.
+const DEFAULTS: &[(&str, &str)] = &[("ConnectTimeout", "10"), ("ConnectionAttempts", "2")];
+
+/// The defaults the user's own argv does not already speak for.
+///
+/// Ours go *before* theirs on the ssh command line, and `-o` keeps the first
+/// value it is given, so offering `ConnectTimeout=10` when the user wrote
+/// `-o ConnectTimeout=60` would silently overrule them. Offering it when the
+/// user said nothing beats `~/.ssh/config`, which is read after the command
+/// line — a config file cannot take our defaults away either way.
+fn missing_defaults(options: &[String]) -> Vec<String> {
+    DEFAULTS
+        .iter()
+        .filter(|(name, _)| !sets_option(options, name))
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect()
+}
+
+/// Does the user's argv already set `-o <name>=…`? `-oX=y` and `-o X=y` are the
+/// same option to ssh, its keywords are case-insensitive, and `-o` inside a
+/// cluster (`-vo X=y`) swallows the rest of the cluster as its value.
+fn sets_option(options: &[String], name: &str) -> bool {
+    let mut i = 0;
+    while i < options.len() {
+        let arg = &options[i];
+        i += 1;
+        if arg == "--" {
+            // Everything after `--` is the destination and its command: a
+            // remote `echo -o ConnectTimeout=5` must not look like ours.
+            break;
+        }
+        let Some(body) = arg.strip_prefix('-') else {
+            continue;
+        };
+        if body.is_empty() || body.starts_with('-') {
+            continue;
+        }
+        let Some(at) = body.find('o') else { continue };
+        let inline = &body[at + 1..];
+        let value = if !inline.is_empty() {
+            inline.to_string()
+        } else if let Some(next) = options.get(i) {
+            i += 1;
+            next.clone()
+        } else {
+            continue;
+        };
+        let key = value.split('=').next().unwrap_or_default().trim();
+        if key.eq_ignore_ascii_case(name) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A fresh 40-hex token per invocation: no stale socket can collide with it,
@@ -383,6 +450,33 @@ mod tests {
         assert_eq!(t(&["--", "ls", "-l"]), vec!["ls", "-l"]);
         assert_eq!(t(&["ls", "-l"]), vec!["ls", "-l"]);
         assert!(t(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_user_choice_of_timeout_beats_our_default() {
+        let t = |s: &[&str]| {
+            let owned: Vec<String> = s.iter().map(|x| x.to_string()).collect();
+            missing_defaults(&owned)
+        };
+        assert_eq!(t(&[]), vec!["ConnectTimeout=10", "ConnectionAttempts=2"]);
+        assert_eq!(
+            t(&["-o", "ConnectTimeout=30"]),
+            vec!["ConnectionAttempts=2"]
+        );
+        // Inline, case-insensitive, clustered: all the same option to ssh.
+        for spelled in [
+            vec!["-o", "connectionattempts=5"],
+            vec!["-oConnectionAttempts=5"],
+            vec!["-vvo", "ConnectAttempts=1", "-o", "ConnectionAttempts=5"],
+        ] {
+            assert_eq!(t(&spelled).len(), 1, "{spelled:?}");
+        }
+        assert!(t(&["-o", "connecttimeout=3", "-o", "ConnectionAttempts=9"]).is_empty());
+        // An unrelated `-o`, a remote command that spells the option, and the
+        // `--` that ends our options all leave the defaults in place.
+        assert_eq!(t(&["-o", "StrictHostKeyChecking=no"]).len(), 2);
+        assert_eq!(t(&["-L", "5432:localhost:5432", "-4"]).len(), 2);
+        assert_eq!(t(&["--", "echo -o ConnectTimeout=5"]).len(), 2);
     }
 
     #[test]

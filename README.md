@@ -78,6 +78,11 @@ Three things follow from that shape:
 - `-t` is added only when you asked for an interactive shell, because the remote
   command is what carries `$BATON_SOCKET` and sshd will not allocate a pty for a
   command on its own.
+- `-o ConnectTimeout=10 -o ConnectionAttempts=2` are added unless your own argv
+  already sets them (yours keeps precedence). A first `connect()` that fails on
+  a link that needs a moment — Wi-Fi just woke, no ARP entry yet — would
+  otherwise end the session with OpenSSH's `Undefined error: 0`, which is
+  `strerror(0)`: a message with no host, no reason and no next step.
 
 `-f`, `-O`, `-W` and `-s` are refused: `baton ssh` has to stay in the foreground
 and run a remote command.
