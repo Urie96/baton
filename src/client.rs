@@ -341,7 +341,7 @@ async fn ask_info(path: &Path) -> Result<Ready> {
 /// `/tmp/baton-<name>-<%C>.sock` (or `/tmp/baton-<name>.sock`) → `Some(name)`.
 /// The tunnel name is the only place a ControlMaster leaves the destination:
 /// it rewrites its own argv, so /proc/<pid>/cmdline no longer has it.
-fn target_hint(path: &Path) -> Option<String> {
+pub(crate) fn target_hint(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let rest = name.strip_prefix("baton-")?.strip_suffix(".sock")?;
     if rest.is_empty() {
@@ -453,8 +453,8 @@ fn tmpdir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve, Source};
     use super::target_hint;
+    use super::{resolve, Source};
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 

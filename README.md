@@ -41,6 +41,63 @@ with one thing: **the tunnel connection itself is the identity**.
 
 ## Quick start
 
+### One command: `baton ssh`
+
+With the binary installed on **both** machines and no configuration anywhere
+(no `~/.ssh/config` line, no `sshd_config` line, nothing installed on the
+remote):
+
+```bash
+baton ssh dev                     # a login shell, tunnel already up
+baton ssh -p 2222 dev -- make -j4 # ssh's own options, then a remote command
+```
+
+Everything after `ssh` is ssh's argv and is passed through untouched; baton's
+own options (`--config`, `--socket`) go before the subcommand. For the length of
+the session `baton` picks a fresh pair of socket paths, runs a server inside the
+`baton ssh` process, and puts the tunnel socket into the remote shell's
+environment:
+
+```text
+baton ssh -p 2222 dev -- ls -l
+  ↓
+ssh -p 2222 -o ControlMaster=no -o ControlPath=none -o ExitOnForwardFailure=yes \
+    -R /tmp/baton-dev-<token>.sock:$XDG_RUNTIME_DIR/.baton-ssh-<token>.sock \
+    dev 'env BATON_SOCKET=/tmp/baton-dev-<token>.sock "$SHELL" -c '\''ls -l'\'''
+```
+
+Three things follow from that shape:
+
+- The local server **dies with the session**. Two `baton ssh` to the same host
+  never share an endpoint, and the disappearance of one cannot strand the other.
+- The forward is ours alone: `ControlMaster=no`/`ControlPath=none` keep a
+  `Host *` master from adopting the `-R` (a forward on the master outlives the
+  session that asked for it). Those `-o` values and `ExitOnForwardFailure=yes`
+  are put first on the command line, so neither `Host *` nor a `-o` on the
+  caller's own command line can quietly drop the tunnel.
+- `-t` is added only when you asked for an interactive shell, because the remote
+  command is what carries `$BATON_SOCKET` and sshd will not allocate a pty for a
+  command on its own.
+
+`-f`, `-O`, `-W` and `-s` are refused: `baton ssh` has to stay in the foreground
+and run a remote command.
+
+One thing is given up on purpose: these sessions have no ControlMaster, so
+`BATON_SSH_CTL` is empty and an action like `rsync` opens its own connection
+instead of reusing the authenticated one. Set `-o ControlMaster=yes` yourself if
+you want that — and then beware the `-R` outliving this session, because a
+forward added to a master belongs to the master.
+
+The remote socket file in `/tmp` is left behind (it is a zero-byte socket, and
+`$TMPDIR` cleanup gets it); a stale `baton-*.sock` with nothing behind it is
+skipped, never trusted.
+
+### A long-lived server, and `~/.ssh/config`
+
+Use this when you want one server for every connection to a host, or when you
+want the remote shell to learn its endpoint from `SetEnv` instead of from a
+wrapper command.
+
 **Local machine** (the one with the screen):
 
 ```bash
@@ -210,7 +267,8 @@ Action name `__info` answers identity only (used by `baton list` / `doctor`).
 
 Working: pipes streaming, separated streams, exit codes, timeouts with process
 group cleanup, client-side cancel, per-connection ssh identity (`SO_PEERCRED` +
-`/proc/<pid>/cmdline` + `ssh -G`), audit log, `list`/`doctor`, and **pty actions**:
+`/proc/<pid>/cmdline` + `ssh -G`), audit log, `list`/`doctor`, `ssh` (one command
+that sets up both ends, needs no config on either side), and **pty actions**:
 the server allocates a pty (80x24 when the client has no terminal), the child
 gets it as a controlling terminal, keys travel as bytes, `SIGWINCH` becomes a
 `Resize` frame, and the client restores its own termios on the way out.

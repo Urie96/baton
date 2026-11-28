@@ -13,7 +13,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -37,10 +37,7 @@ pub struct Server {
 impl Server {
     pub async fn run(self) -> Result<()> {
         let config = Arc::new(Config::load(&self.config_path)?);
-        prepare_socket(&self.socket)?;
-        let listener = UnixListener::bind(&self.socket)
-            .with_context(|| format!("binding {}", self.socket.display()))?;
-        restrict_mode(&self.socket)?;
+        let listener = bind(&self.socket)?;
         log(&format!(
             "listening on {} ({} actions)",
             self.socket.display(),
@@ -54,29 +51,45 @@ impl Server {
              /tmp/baton-%n-%C.sock {}",
             self.socket.display()
         ));
+        serve(listener, config).await
+    }
+}
 
-        let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-        loop {
-            let (stream, _) = match listener.accept().await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    log(&format!("accept failed: {e}"));
-                    continue;
-                }
-            };
-            let Ok(permit) = limit.clone().try_acquire_owned() else {
-                log("refusing connection: too many in flight");
-                drop(stream);
+/// Bind the listening socket, refusing to hide behind a stale file.
+///
+/// Split from [`serve`] because `baton ssh` binds it in its own process: the
+/// local end must exist before ssh starts, and must die with it.
+pub fn bind(socket: &Path) -> Result<UnixListener> {
+    prepare_socket(socket)?;
+    let listener =
+        UnixListener::bind(socket).with_context(|| format!("binding {}", socket.display()))?;
+    restrict_mode(socket)?;
+    Ok(listener)
+}
+
+/// Accept connections until the process goes away: one task per invocation.
+pub async fn serve(listener: UnixListener, config: Arc<Config>) -> Result<()> {
+    let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let (stream, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                log(&format!("accept failed: {e}"));
                 continue;
-            };
-            let config = config.clone();
-            tokio::spawn(async move {
-                if let Err(e) = handle(stream, config).await {
-                    log(&format!("connection error: {e}"));
-                }
-                drop(permit);
-            });
-        }
+            }
+        };
+        let Ok(permit) = limit.clone().try_acquire_owned() else {
+            log("refusing connection: too many in flight");
+            drop(stream);
+            continue;
+        };
+        let config = config.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle(stream, config).await {
+                log(&format!("connection error: {e}"));
+            }
+            drop(permit);
+        });
     }
 }
 
@@ -589,7 +602,18 @@ fn hostname() -> Option<String> {
     std::str::from_utf8(&buf[..end]).ok().map(str::to_string)
 }
 
+/// `baton ssh` runs this server in the foreground of an interactive session:
+/// there, a log line on stderr lands in the middle of the remote shell.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+pub fn set_quiet(quiet: bool) {
+    QUIET.store(quiet, Ordering::Relaxed);
+}
+
 fn log(line: &str) {
+    if QUIET.load(Ordering::Relaxed) {
+        return;
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

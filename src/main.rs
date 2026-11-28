@@ -1,5 +1,6 @@
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 mod client;
@@ -8,6 +9,7 @@ mod identity;
 mod proto;
 mod pty;
 mod server;
+mod ssh;
 
 #[derive(Parser)]
 #[command(
@@ -42,6 +44,26 @@ enum Command {
 
     /// Print the resolved config, socket state, and this connection's identity.
     Doctor,
+
+    /// ssh to a host with the tunnel already set up (one command, both ends).
+    ///
+    /// Everything after `ssh` is ssh's own argv, passed through verbatim; the
+    /// baton options go before the subcommand:
+    ///   baton ssh -p 2222 dev               # interactive shell
+    ///   baton ssh dev -- ls -l              # one remote command
+    ///   baton --config /tmp/x.toml ssh dev  # a different action set
+    Ssh(SshArgs),
+}
+
+#[derive(Args)]
+struct SshArgs {
+    /// ssh's arguments: options, host, and at most one remote command.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "SSH_ARGS"
+    )]
+    args: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -137,6 +159,10 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Doctor => doctor(config_path, cli.socket).await,
+        Command::Ssh(args) => {
+            let code = ssh::run(args.args, config_path, cli.socket).await?;
+            std::process::exit(code);
+        }
     }
 }
 
@@ -165,9 +191,7 @@ async fn doctor(config_path: PathBuf, socket_flag: Option<PathBuf>) -> Result<()
     // The config is what `serve` reads; the client never touches it. So its
     // presence is also how we tell which side of the tunnel we are on.
     let local = config_path.exists();
-    let serve = socket_flag
-        .clone()
-        .unwrap_or_else(|| cfg.socket_path());
+    let serve = socket_flag.clone().unwrap_or_else(|| cfg.socket_path());
 
     if local {
         println!("config     {}", config_path.display());

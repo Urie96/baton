@@ -170,14 +170,49 @@ async fn with_hint(mut id: Identity, hint: Option<&str>) -> Identity {
 /// Parse the ssh client's argv. Tolerant by design: an option we mis-handle
 /// costs a wrong `target`, never a wrong action.
 pub fn parse_ssh_argv(argv: &[String]) -> SshArgs {
-    let mut out = SshArgs::default();
+    let scan = scan_ssh_argv(argv);
+    SshArgs {
+        target: scan.destination.map(|i| argv[i].clone()),
+        config: scan.config,
+        control_path: scan.control_path,
+        port: scan.port,
+        jump: scan.jump,
+    }
+}
+
+/// Where the destination sits in an ssh argv, using ssh's own rule: the first
+/// non-option argument, or the one after `--`.
+///
+/// `baton ssh` needs the index, not just the value: ssh stops parsing options at
+/// the destination, so a flag appended after it would be read as a remote
+/// command instead.
+pub fn destination_index(argv: &[String]) -> Option<usize> {
+    scan_ssh_argv(argv).destination
+}
+
+#[derive(Default)]
+struct Scan {
+    destination: Option<usize>,
+    config: Option<String>,
+    control_path: Option<String>,
+    port: Option<u16>,
+    jump: Option<String>,
+}
+
+fn scan_ssh_argv(argv: &[String]) -> Scan {
+    let mut out = Scan::default();
     let mut i = 1; // skip argv[0]
     while i < argv.len() {
         let arg = &argv[i];
         i += 1;
         if arg == "--" {
-            if out.target.is_none() {
-                out.target = argv.get(i).cloned();
+            // Everything after `--` is positional. A rewritten title keeps
+            // argc but fills the slots with empty strings (macOS), so skip them.
+            while i < argv.len() && argv[i].is_empty() {
+                i += 1;
+            }
+            if i < argv.len() {
+                out.destination = Some(i);
             }
             break;
         }
@@ -222,9 +257,7 @@ pub fn parse_ssh_argv(argv: &[String]) -> SshArgs {
         if arg.is_empty() {
             continue;
         }
-        if out.target.is_none() {
-            out.target = Some(arg.clone());
-        }
+        out.destination = Some(i - 1);
         break;
     }
     out
