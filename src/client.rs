@@ -89,8 +89,27 @@ pub async fn run(run: Run) -> Result<i32> {
     let mut last: Option<anyhow::Error> = None;
     for (index, path) in candidates.iter().enumerate() {
         match UnixStream::connect(path).await {
-            Ok(stream) => return session(stream, path, &run, announce).await,
+            Ok(stream) => {
+                let code = session(stream, path, &run, announce).await;
+                // The call is over; the rest of the scan is a free look at the
+                // leftovers of earlier sessions, and this is the moment the
+                // user is not waiting on anything.
+                if found.source == Source::Scan {
+                    for other in candidates.iter().filter(|o| o.as_path() != path.as_path()) {
+                        unlink_if_dead(other);
+                    }
+                }
+                return code;
+            }
             Err(e) => {
+                // A scanned path that refuses *cannot* come back: nothing holds
+                // the listener, and a `baton ssh` path carries a token no later
+                // session will ever ask for. So remove it rather than report
+                // the same corpse on every call until /tmp ages it out. Files
+                // the caller named are left alone.
+                let pruned = found.source == Source::Scan
+                    && e.kind() == std::io::ErrorKind::ConnectionRefused
+                    && unlink_if_dead(path);
                 // A path from `$BATON_SOCKET` was chosen by this session's ssh,
                 // not by a race against other machines, so the things worth
                 // checking are the two directives that have to agree.
@@ -102,6 +121,9 @@ pub async fn run(run: Run) -> Result<i32> {
                         std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe => {
                             " (the tunnel is up but nothing is behind it: is `baton serve` running \
                              on the machine that owns the ssh client?)"
+                        }
+                        std::io::ErrorKind::ConnectionRefused if pruned => {
+                            " (stale socket removed; reconnect creates a fresh one)"
                         }
                         std::io::ErrorKind::ConnectionRefused => {
                             " (dead tunnel endpoint; reconnect creates a fresh one)"
@@ -421,16 +443,27 @@ fn resolve(
 }
 
 fn scan_tunnels() -> Vec<PathBuf> {
+    list_sockets(&tmpdir(), is_tunnel)
+}
+
+/// `baton run`'s idea of a tunnel endpoint: `/tmp/baton-<name>.sock` and
+/// `/tmp/baton-<name>-%C.sock`. A `baton ssh` session's local end is hidden
+/// (`.baton-ssh-*.sock`) and must not match.
+fn is_tunnel(name: &str) -> bool {
+    name.starts_with("baton-") && name.ends_with(".sock")
+}
+
+/// Socket files in `dir` whose names `wanted` selects, in no particular order.
+fn list_sockets(dir: &Path, wanted: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     use std::os::unix::fs::FileTypeExt;
-    let dir = tmpdir();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !name.starts_with("baton-") || !name.ends_with(".sock") {
+        if !wanted(&name) {
             continue;
         }
         let path = entry.path();
@@ -445,6 +478,63 @@ fn scan_tunnels() -> Vec<PathBuf> {
     out
 }
 
+/// `baton gc` on the remote side: the tunnel endpoints in `$TMPDIR` that
+/// nothing answers on.
+pub fn gc() -> Vec<PathBuf> {
+    prune_dead(&tmpdir(), is_tunnel)
+}
+
+/// Remove the socket files in `dir` that `wanted` selects and that nobody is
+/// listening on; return what went away.
+///
+/// This is how a socket left by a dead session stops being a permanent
+/// resident of `/tmp`. Released sshd versions never unlink the `-R` listeners
+/// they created (upstream fixed that only in 038aa3f3, unreleased), and
+/// `baton ssh` cannot ask them to: its token is fresh every invocation, so
+/// `StreamLocalBindUnlink` has no older file of the same name to remove.
+/// Whoever walks past the file next cleans it up — which is also the only way
+/// to cover the cases an exit handler cannot: a crash, a SIGKILL, a dropped
+/// link, a laptop that never came back.
+pub fn prune_dead(dir: &Path, wanted: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    list_sockets(dir, wanted)
+        .into_iter()
+        .filter(|path| unlink_if_dead(path))
+        .collect()
+}
+
+/// One file: still a socket, still the same inode, and nobody listening.
+fn unlink_if_dead(path: &Path) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    // `symlink_metadata`, not `metadata`: a symlink is not ours to remove.
+    let Ok(before) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !before.file_type().is_socket() {
+        return false;
+    }
+    match std::os::unix::net::UnixStream::connect(path) {
+        // Something accepted. A live tunnel whose forward target is missing
+        // lands here too (connect succeeds, then EOF), and that file is in
+        // use: `baton serve` can be started again behind it.
+        Ok(_) => return false,
+        // Only a refused connection proves there is no listener left. A
+        // timeout is somebody's slow filesystem, not a corpse.
+        Err(e) if e.kind() != std::io::ErrorKind::ConnectionRefused => return false,
+        Err(_) => {}
+    }
+    // Same file we probed: a session that rebound this path in between (which
+    // `StreamLocalBindUnlink` makes the normal takeover for `%C` paths) keeps
+    // its socket.
+    let Ok(after) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !after.file_type().is_socket() || (after.dev(), after.ino()) != (before.dev(), before.ino())
+    {
+        return false;
+    }
+    std::fs::remove_file(path).is_ok()
+}
+
 fn tmpdir() -> PathBuf {
     std::env::var_os("TMPDIR")
         .map(PathBuf::from)
@@ -454,12 +544,85 @@ fn tmpdir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::target_hint;
-    use super::{resolve, Source};
+    use super::{is_tunnel, prune_dead, resolve, Source};
     use std::ffi::OsString;
+    use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
 
     fn scanned(items: &[&str]) -> Vec<PathBuf> {
         items.iter().map(PathBuf::from).collect()
+    }
+
+    /// A directory of our own, so pruning never touches the real `$TMPDIR`.
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("baton-test-{}-{tag}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Bind and immediately drop: the file stays behind, nothing listens.
+    fn dead_socket(path: &Path) {
+        drop(UnixListener::bind(path).unwrap());
+        assert!(path.exists(), "{} should survive the drop", path.display());
+    }
+
+    #[test]
+    fn a_live_listener_is_not_pruned() {
+        let dir = scratch("live");
+        let path = dir.join("baton-dev.sock");
+        let _listener = UnixListener::bind(&path).unwrap();
+        assert!(
+            prune_dead(&dir, |_| true).is_empty(),
+            "a live tunnel is a tunnel"
+        );
+        assert!(path.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_socket_nobody_listens_on_is_pruned() {
+        let dir = scratch("dead");
+        let path = dir.join("baton-dev.sock");
+        dead_socket(&path);
+        assert_eq!(prune_dead(&dir, |_| true), vec![path.clone()]);
+        assert!(!path.exists(), "the stale socket should be gone");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pruning_spares_what_is_not_an_own_socket_file() {
+        let dir = scratch("others");
+        let plain = dir.join("baton-plain.sock");
+        std::fs::write(&plain, b"").unwrap();
+        let link = dir.join("baton-link.sock");
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+
+        assert!(prune_dead(&dir, |_| true).is_empty());
+        assert!(plain.exists(), "a regular file is not a socket");
+        assert!(link.symlink_metadata().is_ok(), "a symlink is not ours");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pruning_only_touches_the_names_it_was_asked_about() {
+        let dir = scratch("names");
+        let tunnel = dir.join("baton-dev.sock");
+        let local = dir.join(".baton-ssh-abc.sock");
+        let other = dir.join("other.sock");
+        for path in [&tunnel, &local, &other] {
+            dead_socket(path);
+        }
+
+        assert_eq!(prune_dead(&dir, is_tunnel), vec![tunnel.clone()]);
+        assert!(!tunnel.exists());
+        assert!(local.exists(), "`baton ssh`'s local end is not a tunnel");
+        assert!(other.exists(), "not our name, not our file");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

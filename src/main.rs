@@ -45,6 +45,16 @@ enum Command {
     /// Print the resolved config, socket state, and this connection's identity.
     Doctor,
 
+    /// Remove tunnel sockets that nothing is listening on.
+    ///
+    /// A socket file outlives the session that made it: released sshd versions
+    /// never unlink their `-R` listeners, and the path of `baton ssh` carries a
+    /// fresh token every time, so no later session will ever reuse it. `baton
+    /// run` removes such a file when it walks past one; this is the explicit
+    /// version, and it also clears the local ends left by killed `baton ssh`
+    /// processes.
+    Gc,
+
     /// ssh to a host with the tunnel already set up (one command, both ends).
     ///
     /// Everything after `ssh` is ssh's own argv, passed through verbatim; the
@@ -129,7 +139,7 @@ async fn main() -> Result<()> {
             }
             if !seen.dead.is_empty() {
                 println!(
-                    "({} dead endpoint(s) skipped: reconnect creates a fresh one)",
+                    "({} dead endpoint(s) skipped — `baton gc` removes them)",
                     seen.dead.len()
                 );
             }
@@ -159,6 +169,18 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Doctor => doctor(config_path, cli.socket).await,
+        Command::Gc => {
+            let mut removed = client::gc();
+            removed.extend(ssh::gc());
+            for path in &removed {
+                println!("removed    {}", path.display());
+            }
+            match removed.len() {
+                0 => println!("nothing to remove"),
+                n => println!("{n} stale socket(s) removed"),
+            }
+            Ok(())
+        }
         Command::Ssh(args) => {
             let code = ssh::run(args.args, config_path, cli.socket).await?;
             std::process::exit(code);
@@ -222,7 +244,7 @@ async fn doctor(config_path: PathBuf, socket_flag: Option<PathBuf>) -> Result<()
             }
             for path in &seen.dead {
                 println!(
-                    "socket     {}  from {source}  (dead: nothing answered)",
+                    "socket     {}  from {source}  (dead: nothing answered; `baton gc` removes it)",
                     path.display()
                 );
             }

@@ -38,6 +38,10 @@ impl Server {
     pub async fn run(self) -> Result<()> {
         let config = Arc::new(Config::load(&self.config_path)?);
         let listener = bind(&self.socket)?;
+        // The path is ours from here until this function returns: give it back
+        // on the way out. Crashes and `SIGKILL` still skip this, which is why
+        // `prepare_socket` and `baton gc` keep their own checks.
+        let _cleanup = UnlinkOnExit::new(&self.socket);
         log(&format!(
             "listening on {} ({} actions)",
             self.socket.display(),
@@ -51,7 +55,80 @@ impl Server {
              /tmp/baton-%n-%C.sock {}",
             self.socket.display()
         ));
-        serve(listener, config).await
+        // `select!`, not a bare `serve`: the point of the guard above is lost
+        // if a signal takes the process down between two `accept` calls.
+        tokio::select! {
+            result = serve(listener, config) => result,
+            signal = shutdown_signal() => {
+                log(&format!("{} received, shutting down", signal));
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Remove the socket file when this process exits on purpose.
+///
+/// Only an exit that reaches `Drop` counts. An exit handler cannot cover a
+/// crash, a `SIGKILL` or a dropped link — for those the file is left to
+/// [`prepare_socket`] on the next start and to `baton gc`.
+struct UnlinkOnExit {
+    path: PathBuf,
+    /// `(dev, ino)` of the file we bound. A rebound path holds a different
+    /// inode, so a takeover that happens before we die keeps its socket.
+    id: Option<(u64, u64)>,
+}
+
+impl UnlinkOnExit {
+    fn new(path: &Path) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let id = std::fs::symlink_metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()));
+        Self {
+            path: path.to_path_buf(),
+            id,
+        }
+    }
+}
+
+impl Drop for UnlinkOnExit {
+    fn drop(&mut self) {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let Some(id) = self.id else { return };
+        // `symlink_metadata`: never follow a link somebody put in our place.
+        let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
+            return;
+        };
+        if !meta.file_type().is_socket() || (meta.dev(), meta.ino()) != id {
+            return;
+        }
+        if std::fs::remove_file(&self.path).is_err() {
+            log(&format!("could not remove {}", self.path.display()));
+        }
+    }
+}
+
+/// SIGINT/SIGTERM, in `baton serve` only.
+///
+/// Deliberately not part of [`serve`]: `baton ssh` runs that accept loop in
+/// its own process and leaves SIGINT to ssh, so a handler shared with it would
+/// either swallow the user's Ctrl-C or be dead weight.
+async fn shutdown_signal() -> &'static str {
+    use tokio::signal::unix::{signal, SignalKind};
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
+    match signal(SignalKind::terminate()) {
+        Ok(mut term) => tokio::select! {
+            _ = term.recv() => "SIGTERM",
+            _ = interrupt => "SIGINT",
+        },
+        Err(e) => {
+            // No SIGTERM handler: Ctrl-C alone still gets a clean exit.
+            log(&format!("cannot watch SIGTERM: {e}"));
+            let _ = interrupt.await;
+            "SIGINT"
+        }
     }
 }
 
@@ -103,6 +180,11 @@ async fn handle(mut stream: UnixStream, config: Arc<Config>) -> Result<()> {
             Ok(Ok(C2S::Stdin(_) | C2S::Resize { .. })) => {
                 bail!("client sent a data frame before its hello")
             }
+            // Nobody said anything before the connection closed. That is not a
+            // failed call: it is a liveness probe (`baton gc`, the tunnel scan
+            // in `baton run`) or a client killed before its hello, and there is
+            // no peer left to tell either way.
+            Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Ok(Err(e)) => {
                 // Best effort: an unparseable Hello is usually version skew, and the
                 // peer can still read an Error frame. Say what to do about it.
@@ -619,4 +701,72 @@ fn log(line: &str) {
         .map(|d| d.as_secs())
         .unwrap_or_default();
     eprintln!("baton[{now}] {line}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UnlinkOnExit;
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+
+    /// A directory of our own, so a test never touches the real `$TMPDIR`.
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "baton-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_socket_we_bound_goes_away_with_us() {
+        let dir = scratch("unlink");
+        let path = dir.join("baton.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        {
+            let _guard = UnlinkOnExit::new(&path);
+        }
+        assert!(!path.exists(), "the listening socket should be gone");
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_path_somebody_rebound_is_not_ours_to_remove() {
+        let dir = scratch("rebind");
+        let path = dir.join("baton.sock");
+        let first = UnixListener::bind(&path).unwrap();
+        let guard = UnlinkOnExit::new(&path);
+        // The `%C`-style takeover: same name, different file underneath.
+        std::fs::remove_file(&path).unwrap();
+        let second = UnixListener::bind(&path).unwrap();
+        drop(guard);
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(
+            meta.file_type().is_socket(),
+            "the rebound socket must survive our exit"
+        );
+        drop((first, second));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A path we never bound (nothing there when the guard was made) is not a
+    /// file to tidy up later.
+    #[test]
+    fn a_socket_that_appeared_after_us_is_left_alone() {
+        let dir = scratch("late");
+        let path = dir.join("baton.sock");
+        let guard = UnlinkOnExit::new(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        drop(guard);
+        assert!(path.exists(), "somebody else's socket must stay");
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

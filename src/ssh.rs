@@ -70,6 +70,12 @@ pub async fn run(
     let local = socket.unwrap_or_else(|| local_socket(&token));
     let remote = remote_socket(&target, &token);
 
+    // Our own leftovers first: a killed `baton ssh` never reached the
+    // `remove_file` at the bottom of this function, and the token it used will
+    // never be asked for again. One readdir, one connect each, and the live
+    // sessions in the same directory are untouched.
+    let _ = gc();
+
     // The local end lives in this process: bind first, then hand the socket to
     // the accept loop, then start ssh. If ssh never comes up, the listener dies
     // with us rather than lingering as a dead socket for the next call to find.
@@ -223,15 +229,34 @@ fn token() -> Result<String> {
 
 /// The local end. Hidden (`.` prefix) so `baton run`'s `baton-*.sock` scan does
 /// not mistake our listener for a tunnel endpoint.
+fn local_name(token: &str) -> String {
+    format!(".baton-ssh-{token}.sock")
+}
+
 fn local_socket(token: &str) -> PathBuf {
-    let name = format!(".baton-ssh-{token}.sock");
+    local_dir().join(local_name(token))
+}
+
+/// Where the local ends live: `$XDG_RUNTIME_DIR` when the resulting path still
+/// fits in `sun_path`, `/tmp` otherwise (macOS has no `XDG_RUNTIME_DIR`, and the
+/// Nix runtime dir can be long).
+fn local_dir() -> PathBuf {
+    let longest = local_name(&"0".repeat(TOKEN_LEN));
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-        let path = PathBuf::from(dir).join(&name);
-        if path.as_os_str().len() <= PATH_LIMIT {
-            return path;
+        let dir = PathBuf::from(dir);
+        if dir.join(&longest).as_os_str().len() <= PATH_LIMIT {
+            return dir;
         }
     }
-    PathBuf::from("/tmp").join(name)
+    PathBuf::from("/tmp")
+}
+
+/// The local listeners of `baton ssh` sessions that were killed before their
+/// `remove_file` could run. Called at startup and by `baton gc`.
+pub fn gc() -> Vec<PathBuf> {
+    crate::client::prune_dead(&local_dir(), |name| {
+        name.starts_with(".baton-ssh-") && name.ends_with(".sock")
+    })
 }
 
 /// The remote end: `/tmp/baton-<name>-<token>.sock`.

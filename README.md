@@ -88,9 +88,9 @@ instead of reusing the authenticated one. Set `-o ControlMaster=yes` yourself if
 you want that — and then beware the `-R` outliving this session, because a
 forward added to a master belongs to the master.
 
-The remote socket file in `/tmp` is left behind (it is a zero-byte socket, and
-`$TMPDIR` cleanup gets it); a stale `baton-*.sock` with nothing behind it is
-skipped, never trusted.
+The remote socket file in `/tmp` is left behind when the session ends (see
+[sockets that outlive their session](#sockets-that-outlive-their-session)); a
+stale `baton-*.sock` with nothing behind it is skipped, never trusted.
 
 ### A long-lived server, and `~/.ssh/config`
 
@@ -187,6 +187,53 @@ the remote sshd accepts the connection and then closes it. Compare the
 destination in `~/.ssh/config` with the `listening on …` line `baton serve`
 prints, and with the `RemoteForward` example it logs right after.
 
+## Sockets that outlive their session
+
+There are two socket files per session and only one of them is ours to remove:
+
+| File | Bound by | Removed by |
+| --- | --- | --- |
+| local `$XDG_RUNTIME_DIR/.baton-ssh-<token>.sock` | `baton ssh` itself | itself, when ssh exits |
+| remote `/tmp/baton-<host>-<token>.sock` | **the remote sshd**, for `-R` | `baton run` / `baton gc` (below) |
+
+`baton serve`'s own listener (`/run/user/1000/baton.sock`, or
+`/tmp/baton-<uid>.sock`) is a third file and belongs to whoever bound it, so it
+is unlinked on the way out: `SIGINT`/`SIGTERM` are caught, and the `dev`/`ino`
+of the file are checked first, so a path another `baton serve` took over in the
+meantime keeps its socket. A crash or a `SIGKILL` still leaves the file behind;
+the next start detects it (a `connect()` that is refused means nobody listens)
+and rebinds, and `baton gc` removes it in the meantime.
+
+Nothing in released OpenSSH deletes the second one: `sshd` closes the listener
+but never `unlink`s the path (upstream fixed this in November 2026, `038aa3f3`,
+not yet in a release), and `sshd_config`'s `StreamLocalBindUnlink` only removes an
+**existing file of the same name before binding** — useless here, because
+`baton ssh` picks a fresh token every invocation and so no later session asks for
+that path again.
+
+So the file is removed later, by whoever walks past it:
+
+- `baton run` unlinks a scanned endpoint that refuses a connection: the one it
+  was skipping (with a note) and, once the call is over, the rest of the scan.
+  Only `ECONNREFUSED` counts: a socket that *accepts* and then hangs up is a
+  live forward with a dead `baton serve` behind it, and stays. Before unlinking,
+  the file's `dev`/`ino` are compared again, so a session that rebound the path
+  in the meantime (the normal `%C` takeover) keeps its socket. Paths named by
+  `--socket` or `$BATON_SOCKET` are never touched.
+- `baton gc` does the same over all of `$TMPDIR` at once, plus the hidden
+  `.baton-ssh-*.sock` local ends that a killed `baton ssh` could not remove.
+  `baton ssh` also runs that local half on startup.
+
+Pruning by whoever walks past is the only approach that covers the cases an
+exit handler cannot: a crash, a `SIGKILL`, a dropped link, a laptop that never
+woke up. Hosts you never revisit still get cleaned by `systemd-tmpfiles` (it
+skips live unix sockets and ages out the rest) or by the reboot that clears
+`/tmp`.
+
+The `%C` mode from `contrib/ssh_config.snippet` accumulates nothing in the first
+place: its path is stable, so `StreamLocalBindUnlink yes` has the next session
+reuse the name, and the leftover is replaced rather than added to.
+
 ## How a call is decided
 
 | Layer | Who decides |
@@ -267,7 +314,7 @@ Action name `__info` answers identity only (used by `baton list` / `doctor`).
 
 Working: pipes streaming, separated streams, exit codes, timeouts with process
 group cleanup, client-side cancel, per-connection ssh identity (`SO_PEERCRED` +
-`/proc/<pid>/cmdline` + `ssh -G`), audit log, `list`/`doctor`, `ssh` (one command
+`/proc/<pid>/cmdline` + `ssh -G`), audit log, `list`/`doctor`/`gc`, `ssh` (one command
 that sets up both ends, needs no config on either side), and **pty actions**:
 the server allocates a pty (80x24 when the client has no terminal), the child
 gets it as a controlling terminal, keys travel as bytes, `SIGWINCH` becomes a
